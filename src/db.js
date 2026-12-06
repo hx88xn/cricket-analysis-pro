@@ -162,6 +162,10 @@ function ensureColumns() {
   addCol("grounds", "profile", "TEXT");
   addCol("grounds", "image", "TEXT");
   addCol("grounds", "size_json", "TEXT");
+  // Names of the ground's two bowling ends (e.g. PAVILION END / CITY END).
+  // Optional: the coding screen falls back to NEAR END / FAR END.
+  addCol("grounds", "end1", "TEXT");
+  addCol("grounds", "end2", "TEXT");
   addCol("players", "image", "TEXT"); // player portrait (data URL)
   addCol("players", "nationality", "TEXT"); // player nationality
   addCol("teams", "image", "TEXT"); // team logo (data URL)
@@ -182,6 +186,7 @@ function ensureColumns() {
   addCol("matches", "opening_striker_id", "TEXT");
   addCol("matches", "opening_nonstriker_id", "TEXT");
   addCol("matches", "opening_bowler_id", "TEXT");
+  addCol("matches", "opening_bowl_end", "TEXT"); // end the first over is bowled from
 
   const cols = db.prepare("PRAGMA table_info(players)").all().map((c) => c.name);
   if (!cols.includes("sort_order")) {
@@ -356,6 +361,7 @@ const mapCoach = (r) => r && {
 const mapGround = (r) => r && {
   id: r.id, name: r.name, country: r.country, state: r.state, city: r.city,
   profile: r.profile || "", image: r.image || "", size: parseJson(r.size_json, []),
+  end1: r.end1 || "", end2: r.end2 || "",
 };
 const mapBowlerSpec = (r) => r && { id: r.id, name: r.name, bowlingType: r.bowling_type, bowlingStyle: r.bowling_style };
 
@@ -505,6 +511,7 @@ function rowToMatch(m) {
     openingStrikerId: m.opening_striker_id || "",
     openingNonStrikerId: m.opening_nonstriker_id || "",
     openingBowlerId: m.opening_bowler_id || "",
+    openingBowlEnd: m.opening_bowl_end || "",
     teamA: sideOf(m.id, "A", m), teamB: sideOf(m.id, "B", m),
     state,
   };
@@ -615,13 +622,14 @@ function deleteOfficial(id) {
 
 function saveGround(g) {
   const id = g.id || genId("g", "grounds");
-  db.prepare(`INSERT INTO grounds (id,name,country,state,city,profile,image,size_json)
-    VALUES (@id,@name,@country,@state,@city,@profile,@image,@size_json)
+  db.prepare(`INSERT INTO grounds (id,name,country,state,city,profile,image,size_json,end1,end2)
+    VALUES (@id,@name,@country,@state,@city,@profile,@image,@size_json,@end1,@end2)
     ON CONFLICT(id) DO UPDATE SET name=@name, country=@country, state=@state, city=@city,
-      profile=@profile, image=@image, size_json=@size_json`)
+      profile=@profile, image=@image, size_json=@size_json, end1=@end1, end2=@end2`)
     .run({
       id, name: g.name, country: g.country || "", state: g.state || "", city: g.city || "",
       profile: g.profile || "", image: g.image || "", size_json: JSON.stringify(g.size || []),
+      end1: (g.end1 || "").trim(), end2: (g.end2 || "").trim(),
     });
   return { ...g, id };
 }
@@ -834,7 +842,8 @@ function saveMatchToss(id, toss = {}) {
   if (!m) return null;
   db.prepare(`UPDATE matches SET toss_won_by=@toss_won_by, toss_decision=@toss_decision,
       opening_striker_id=@opening_striker_id, opening_nonstriker_id=@opening_nonstriker_id,
-      opening_bowler_id=@opening_bowler_id, status=@status, updated_at=@updated_at WHERE id=@id`)
+      opening_bowler_id=@opening_bowler_id, opening_bowl_end=@opening_bowl_end,
+      status=@status, updated_at=@updated_at WHERE id=@id`)
     .run({
       id,
       toss_won_by: toss.tossWonBy || "",
@@ -842,6 +851,7 @@ function saveMatchToss(id, toss = {}) {
       opening_striker_id: toss.openingStrikerId || "",
       opening_nonstriker_id: toss.openingNonStrikerId || "",
       opening_bowler_id: toss.openingBowlerId || "",
+      opening_bowl_end: toss.openingBowlEnd || "",
       status: toss.status || "RESUME",
       updated_at: new Date().toISOString(),
     });

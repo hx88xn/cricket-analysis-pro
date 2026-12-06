@@ -6,32 +6,55 @@ const { execFile } = require("child_process");
 const db = require("./src/db");
 const pdf = require("./src/pdf");
 
-// Locate ffmpeg/ffprobe: prefer common install paths (a packaged app's PATH may
-// not include Homebrew), else fall back to a bare PATH lookup.
-function findBinary(name) {
-  for (const c of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, `/usr/bin/${name}`]) {
+// The ffmpeg-static binary installed with the app. Windows has no system ffmpeg
+// to fall back on, so the installer must carry this one. Inside a packaged app
+// the module resolves to a path in app.asar, but executables cannot run from
+// the archive: electron-builder unpacks it (asarUnpack) next to it instead.
+function bundledFfmpeg() {
+  try {
+    const p = require("ffmpeg-static");
+    if (!p) return null;
+    const unpacked = p.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+    return fs.existsSync(unpacked) ? unpacked : null;
+  } catch {
+    return null;
+  }
+}
+
+// Prefer the bundled ffmpeg, then common install paths (a packaged app's PATH
+// may not include Homebrew), else a bare PATH lookup.
+function findFfmpeg() {
+  const bundled = bundledFfmpeg();
+  if (bundled) return bundled;
+  for (const c of ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]) {
     try { if (fs.existsSync(c)) return c; } catch { /* ignore */ }
   }
-  return name;
+  return "ffmpeg";
 }
-const FFMPEG = findBinary("ffmpeg");
-const FFPROBE = findBinary("ffprobe");
+const FFMPEG = findFfmpeg();
 
 function run(bin, args) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, { maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) reject(new Error(stderr || err.message));
-      else resolve({ stdout, stderr });
+      if (err && err.code === "ENOENT") {
+        reject(new Error("ffmpeg was not found. Reinstall CRICPRO, or install ffmpeg and add it to PATH."));
+      } else if (err) {
+        reject(new Error(stderr || err.message));
+      } else {
+        resolve({ stdout, stderr });
+      }
     });
   });
 }
 
-async function hasAudioStream(file) {
-  try {
-    const { stdout } = await run(FFPROBE,
-      ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", file]);
-    return stdout.trim().length > 0;
-  } catch { return false; }
+// `ffmpeg -i` with no output exits non-zero by design but still prints the
+// input's stream list to stderr, which is all this needs (no ffprobe to ship).
+function hasAudioStream(file) {
+  return new Promise((resolve) => {
+    execFile(FFMPEG, ["-hide_banner", "-i", file], { maxBuffer: 16 * 1024 * 1024 }, (_err, _stdout, stderr) => {
+      resolve(/Stream #\d+:\d+.*: Audio:/.test(String(stderr || "")));
+    });
+  });
 }
 
 if (process.env.ELECTRON_DOCKER === "1") {

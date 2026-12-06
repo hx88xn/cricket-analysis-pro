@@ -1485,6 +1485,9 @@ const GROUND_CFG = {
     { key: "country", label: "Country", type: "text" },
     { key: "state", label: "State", type: "text" },
     { key: "city", label: "City", type: "text" },
+    // The two bowling ends offered on the coding screen and in the Toss popup.
+    { key: "end1", label: "Bowling End 1", type: "text" },
+    { key: "end2", label: "Bowling End 2", type: "text" },
     { key: "profile", label: "Ground Profile", type: "textarea" },
     { key: "image", label: "Ground Image", type: "image" },
     { key: "size", label: "Ground Size in Meters", type: "ground" },
@@ -1565,6 +1568,22 @@ const isWicket = (b) => !!b.wicket || b.tally === "W";
 const shortName2 = (n) => String(n || "").split(" ").slice(0, 2).join(" ");
 const sameBatsman = (a, b) => !!a && !!b && (a === b || shortName2(a) === shortName2(b));
 // Wickets credited to the bowler (run-outs / retired / obstruction are not).
+// Standard scorecard notation: "c SMITH b JONES", "run out (SMITH/CAREY)".
+// Balls saved before the Wickets popup recorded fielders keep the old wording.
+function howOutText(out) {
+  const how = out.how || "Out", b = out.bowler || "", f = out.fielders || [];
+  switch (how) {
+    case "Bowled": return `b ${b}`;
+    case "LBW": return `lbw b ${b}`;
+    case "Caught": return f[0] ? `c ${f[0]} b ${b}` : `Caught b ${b}`;
+    case "Caught & Bowled": return `c & b ${b}`;
+    case "Stumped": return f[0] ? `st ${f[0]} b ${b}` : `Stumped b ${b}`;
+    case "Hit Wicket": return `hit wicket b ${b}`;
+    case "Run Out": return f.length ? `run out (${f.join("/")})` : "run out";
+    default: return how;
+  }
+}
+
 const bowlerWicket = (b) => isWicket(b) && !/run\s*out|retired|obstruct|timed|handled/i.test(b.dismissal || "");
 
 // ---- innings assembly -----------------------------------------------------
@@ -1661,7 +1680,7 @@ function battingCard(balls) {
   for (const b of balls) {
     if (!isWicket(b) || !b.outBatsman) continue;
     const key = m.has(b.outBatsman) ? b.outBatsman : (m.has(shortName2(b.outBatsman)) ? shortName2(b.outBatsman) : null);
-    if (key) m.get(key).out = { how: b.dismissal || "Out", bowler: b.bowler };
+    if (key) m.get(key).out = { how: b.dismissal || "Out", bowler: b.bowler, fielders: b.fielders || [] };
   }
   return order.map((n) => {
     const r = m.get(n), scoring = r.balls - r.dots;
@@ -2007,7 +2026,7 @@ function reportScorecard(inns) {
     const rows = bc.map((r) => {
       const isEx = expanded.has(i.innings + "|" + r.name);
       const pb = strikerBalls([i], r.name);
-      const main = `<tr class="rep-sc-row" data-sc-expand="${esc(i.innings + "|" + r.name)}"><td class="rep-l"><span class="rep-exp">${isEx ? "−" : "+"}</span> ${esc(r.name)}</td><td class="rep-l rep-muted">${r.out ? esc(r.out.how + (r.out.bowler && /caught|bowled|lbw|stump/i.test(r.out.how) ? " b " + r.out.bowler : "")) : "not out"}</td><td>${r.runs}</td><td>${r.balls}</td><td>${num(r.sr)}</td><td>${r.ones}</td><td>${r.twos}</td><td>${r.threes}</td><td>${r.fours}</td><td>${r.sixes}</td><td>${r.dots}</td><td>${num(r.rss)}</td><td>${num(r.dbPct)}</td></tr>`;
+      const main = `<tr class="rep-sc-row" data-sc-expand="${esc(i.innings + "|" + r.name)}"><td class="rep-l"><span class="rep-exp">${isEx ? "−" : "+"}</span> ${esc(r.name)}</td><td class="rep-l rep-muted">${r.out ? esc(howOutText(r.out)) : "not out"}</td><td>${r.runs}</td><td>${r.balls}</td><td>${num(r.sr)}</td><td>${r.ones}</td><td>${r.twos}</td><td>${r.threes}</td><td>${r.fours}</td><td>${r.sixes}</td><td>${r.dots}</td><td>${num(r.rss)}</td><td>${num(r.dbPct)}</td></tr>`;
       const detail = isEx ? `<tr class="rep-sc-detail"><td colspan="13"><div class="rep-sc-panels"><div><div class="rep-sub">Spider Wagon</div>${wagonFieldSvg(pb, false)}</div><div><div class="rep-sub">Sector Wagon</div>${wagonFieldSvg(pb, true)}</div><div><div class="rep-sub">Pitch Map</div>${pitchGrid(pb)}</div></div>${tallyChips(pb)}</td></tr>` : "";
       return main + detail;
     }).join("");
@@ -3988,6 +4007,15 @@ function bowlersOf(side) {
   return pool.length ? pool : xi;
 }
 
+// A ground's two bowling ends from Ground Master, else the defaults. Must
+// produce the same strings as the coding screen (renderer.js groundEndsOf /
+// DEFAULT_BOWL_ENDS), which shows and alternates whatever is chosen here.
+function groundBowlEnds(ground) {
+  const a = String((ground && ground.end1) || "").trim().toUpperCase();
+  const b = String((ground && ground.end2) || "").trim().toUpperCase();
+  return a && b && a !== b ? [a, b] : ["FAR END", "NEAR END"];
+}
+
 function playerOptions(players, selectedId) {
   return [`<option value="">Select</option>`]
     .concat(players.map((p) =>
@@ -3998,6 +4026,8 @@ function playerOptions(players, selectedId) {
 async function openTossPopup(matchId, refresh) {
   const match = await dbCall("getMatch", matchId);
   if (!match) return toast("Could not load that match", true);
+  const ground = ((await dbCall("grounds")) || []).find((g) => g.id === match.groundId);
+  const ends = groundBowlEnds(ground);
   const sides = { A: match.teamA || {}, B: match.teamB || {} };
   if (!(sides.A.playingXIPlayers || []).length || !(sides.B.playingXIPlayers || []).length) {
     return toast("Both teams need a playing XI before the toss — finish team selection first.", true);
@@ -4089,6 +4119,7 @@ async function openTossPopup(matchId, refresh) {
     const strikerId = match.openingStrikerId || (xi[0] && xi[0].id) || "";
     const nonStrikerId = match.openingNonStrikerId || (xi[1] && xi[1].id) || "";
     const bowlerId = match.openingBowlerId || (bowlers[0] && bowlers[0].id) || "";
+    const endPick = ends.includes(match.openingBowlEnd) ? match.openingBowlEnd : ends[0];
     body.innerHTML = `
       <div class="toss-note"><strong>${esc(bat.name)}</strong> batting · <strong>${esc(bowl.name)}</strong> bowling</div>
       <div class="toss-form">
@@ -4107,6 +4138,11 @@ async function openTossPopup(matchId, refresh) {
               `<option value="${esc(p.id)}"${p.id === bowlerId ? " selected" : ""}>${esc(bowlerOptionLabel(p))}</option>`)).join("")
           }</select>
         </label>
+        <label class="toss-row">
+          <span class="field-label">Bowling From</span>
+          <select class="field-select" id="toss-end">${ends.map((e) =>
+            `<option value="${esc(e)}"${e === endPick ? " selected" : ""}>${esc(e)}</option>`).join("")}</select>
+        </label>
       </div>
       <div class="toss-actions">
         <button type="button" class="btn-main toss-ghost" id="toss-back">Back</button>
@@ -4123,6 +4159,7 @@ async function openTossPopup(matchId, refresh) {
         tossWonBy: sides[wonSide].code || sides[wonSide].name,
         tossDecision: decision,
         openingStrikerId: s, openingNonStrikerId: ns, openingBowlerId: bw,
+        openingBowlEnd: body.querySelector("#toss-end").value,
         status: "RESUME",
       });
       if (!saved) return toast("Could not save the toss", true);

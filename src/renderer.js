@@ -109,6 +109,24 @@ const DISMISSALS = [
   "Caught & Bowled", "Handled Ball", "Obstructing Field",
 ];
 
+// What each dismissal needs (Laws of Cricket / scorecard notation):
+// `bowler` — credited to the bowler; `fielders` — how many fielders it names
+// (Caught: the catcher, Stumped: the keeper, Run Out: up to two, e.g. thrower
+// and the fielder who broke the wicket); `eitherEnd` — the non-striker can be
+// the batter out. The prototype.js scorecard (howOutText) reads the result.
+const DISMISSAL_RULES = {
+  "Bowled":            { bowler: true,  fielders: 0 },
+  "Caught":            { bowler: true,  fielders: 1 },
+  "LBW":               { bowler: true,  fielders: 0 },
+  "Run Out":           { bowler: false, fielders: 2, eitherEnd: true },
+  "Stumped":           { bowler: true,  fielders: 1 },
+  "Hit Wicket":        { bowler: true,  fielders: 0 },
+  "Caught & Bowled":   { bowler: true,  fielders: 0 },
+  "Handled Ball":      { bowler: false, fielders: 0, eitherEnd: true },
+  "Obstructing Field": { bowler: false, fielders: 0, eitherEnd: true },
+};
+const bowlerCredited = (dismissal) => (DISMISSAL_RULES[dismissal] || { bowler: true }).bowler;
+
 const MATCH_EVENTS_NAV = [
   "Breaks", "Other Wickets", "Power Play", "Revised Overs", "Revised Target",
   "End Innings", "Match Results", "Match Info Edit", "Batsman In / Out Time",
@@ -144,10 +162,17 @@ const state = {
   // Appeals toggle (events grid): armed/disarmed per ball, double-click opens
   // the Appeals popup. Purely a flag — adds nothing to the score.
   appeals: false,
+  // DS (default settings: every field entered by hand) or LI (last input:
+  // Start Ball pre-fills the delivery — see applyLastInput). Saved per match.
+  entryMode: "DS",
+  approach: "OTW",    // OTW / RTW / CD above the pitch map, recorded per ball
   striker: "RAVINDERPAL SINGH",
   nonStriker: "SAAD BIN ZAFAR",
   bowler: "JITEN RAMANANDI -L FAST",
   bowlEnd: "FAR END",
+  // The match ground's two named ends from Ground Master, or null to use
+  // DEFAULT_BOWL_ENDS. Loaded at boot, never saved (the master owns it).
+  groundEnds: null,
   bat: {
     striker:   { runs: 31, balls: 14, fours: 3, sixes: 1 },
     nonStriker:{ runs: 18, balls: 10, fours: 0, sixes: 0 },
@@ -302,14 +327,71 @@ function applyShotType(name) {
   return false;
 }
 
-// LI toggle: copy the previous ball's bowl type + shot type into the current
-// selection (handy when consecutive balls are the same delivery/shot).
-function copyLastBallTypes() {
-  const last = state.log[state.log.length - 1];
-  if (!last) { toast("No previous ball to copy from"); return; }
-  applyBowlType(last.bowl);
-  applyShotType(last.shot);
-  toast(`Copied last ball: ${last.bowl || "—"} / ${last.shot || "—"}`);
+// ---- DS / LI entry mode ----------------------------------------------------
+// LI pre-fills a new delivery with the inputs that usually repeat, so a whole
+// over can be coded by changing only what differs. Batter-side inputs (shot
+// type, footwork, wagon wheel) repeat the previous coded ball whoever is on
+// strike — wagon and pitch points are re-mirrored for the new striker's hand.
+// Bowler-side inputs (bowl type, OTW/RTW/CD, pitch map) come from the current
+// bowler's last coded ball: within an over that is the previous ball, and a
+// new bowler gets his own earlier settings rather than the last bowler's.
+// Runs, extras, wickets, event tags, In Air and speed are never carried: they
+// change every ball, and a stale copy would read as real data. Only empty
+// fields are filled, so switching to LI mid-ball keeps what is already entered.
+
+function setApproach(value) {
+  state.approach = value;
+  document.querySelectorAll('.pitch-overlay-btn[data-group="otw"]').forEach((b) =>
+    b.classList.toggle("active", b.textContent.trim() === value));
+}
+
+// Most recent ball in this innings that matches, skipping balls with no
+// coding on that side (e.g. the dot balls End Over pads an over out with).
+function lastCodedBall(matches) {
+  for (let i = state.log.length - 1; i >= 0; i -= 1) {
+    if (matches(state.log[i])) return state.log[i];
+  }
+  return null;
+}
+
+// Wagon and pitch points are stored in the orientation they were coded in, and
+// the artwork mirrors with the striker's hand. True when the saved ball's
+// orientation differs from the current one, i.e. its points must be mirrored
+// (the same normalisation the reports apply: wagonCanonX / ppScatter).
+function needsMirror(row) {
+  const rowMirrored = row.mirrored === undefined ? true : !!row.mirrored;
+  return rowMirrored !== !!state.fieldMirrored;
+}
+
+function applyLastInput() {
+  if (state.entryMode !== "LI" || !state.ballStarted || editingBall) return;
+  const bowler = shortName(state.bowler);
+  const bowlRow = lastCodedBall((r) => r.bowler === bowler && (r.bowl || (r.pitch || []).length));
+  const batRow = lastCodedBall((r) => r.shot || r.wagon || r.footwork);
+
+  if (bowlRow) {
+    if (!state.bowlType && bowlRow.bowl) applyBowlType(bowlRow.bowl);
+    if (bowlRow.approach) setApproach(bowlRow.approach);
+    const svg = document.getElementById("pitch-overlay-svg");
+    if (svg && !(state.pitchInputs || []).length && (bowlRow.pitch || []).length) {
+      const flip = needsMirror(bowlRow);
+      state.pitchInputs = bowlRow.pitch.map((p) => ({ x: flip ? 100 - p.x : p.x, y: p.y, kind: p.kind || "pitch" }));
+      state.pitchInputs.forEach((p) => addPitchDot(svg, p.x, p.y, p.kind));
+      const last = state.pitchInputs[state.pitchInputs.length - 1];
+      state.lastPitch = { x: last.x, y: last.y };
+    }
+  }
+  if (batRow) {
+    if (!state.shotType && batRow.shot) applyShotType(batRow.shot);
+    if (!state.footwork && batRow.footwork) { state.footwork = batRow.footwork; syncTagControls(); }
+    if (!state.lastWagon && batRow.wagon) {
+      const x = needsMirror(batRow) ? 649 - batRow.wagon.x : batRow.wagon.x;
+      const y = batRow.wagon.y;
+      addWagonLine(x, y, runColor(state.pendingRuns || 0));
+      // Named placements are relative to the batter, so they carry unchanged.
+      state.pendingPlacement = batRow.placement || wagonRegion(x, y);
+    }
+  }
 }
 
 // Show/point the panel expand arrow (hidden when the category has no extra page)
@@ -380,15 +462,17 @@ function wireToggles() {
     state.shotExpanded = !state.shotExpanded; renderBatGrid();
   });
 
-  // LI radio: copy the last ball's bowl + shot type into the current selection
-  document.getElementById("radio-li")?.addEventListener("click", copyLastBallTypes);
+  document.querySelectorAll('input[name="ds"]').forEach((el) => {
+    el.addEventListener("change", () => {
+      if (!el.checked) return;
+      state.entryMode = el.value;
+      applyLastInput(); // switching to LI mid-ball fills whatever is still empty
+      scheduleSave();
+    });
+  });
 
   document.querySelectorAll(".pitch-overlay-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const g = btn.getAttribute("data-group");
-      document.querySelectorAll(`.pitch-overlay-btn[data-group="${g}"]`).forEach((t) => t.classList.remove("active"));
-      btn.classList.add("active");
-    });
+    btn.addEventListener("click", () => setApproach(btn.textContent.trim()));
   });
 }
 
@@ -1234,14 +1318,46 @@ function stageDelivery(params, keyMark) {
 // Commit the staged delivery (or a dot ball if nothing was entered) to the log.
 function commitBall() {
   const p = state.pending || { runs: 0, ext: 0, legal: true };
+  if (missingWagonEntry(p)) { confirmNoWagon(p); return; }
   logBall(p); // logBall resets ballStarted, pending, staged and the button label
+}
+
+// Runs off the bat need a wagon wheel line, or the run-scoring reports lose
+// the shot. Byes, leg-byes, wides and penalties are not hit, so they are not
+// checked. A line LI carried over counts as an entry.
+function missingWagonEntry(p) {
+  const batRuns = Number(p.runs) > 0 && !p.bye;
+  return batRuns && !state.lastWagon;
+}
+
+function confirmNoWagon(p) {
+  const runs = Number(p.runs);
+  const why = "No wagon wheel entry has been made for this ball.";
+  const body = `
+    <div class="confirm-box">
+      <p>${runs} run${runs === 1 ? "" : "s"} scored. ${why}
+        Are you sure you want to end the ball without updating it?</p>
+      <div class="btn-row-modal center">
+        <button class="m-btn m-green" id="nw-add">Add Wagon Wheel</button>
+        <button class="m-btn m-red" id="nw-end">End Ball Anyway</button>
+      </div>
+    </div>`;
+  openOverlay(popupShell("WAGON WHEEL NOT UPDATED", body));
+  document.getElementById("nw-add")?.addEventListener("click", () => {
+    closeOverlay();
+    flash(document.getElementById("field-map-wrap"));
+  });
+  document.getElementById("nw-end")?.addEventListener("click", () => {
+    closeOverlay();
+    logBall(state.pending || p);
+  });
 }
 
 function shortName(name) {
   return (name || "").split(" ").slice(0, 2).join(" ");
 }
 
-function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = false, wicket = false, extLabel = "", overthrow = 0, rbw = 0, outBatsman = null, dismissal = "" }) {
+function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = false, wicket = false, extLabel = "", overthrow = 0, rbw = 0, outBatsman = null, dismissal = "", fielders = [] }) {
   if (!ballInputAllowed()) return; // over + ball must be started first
   // The over already holds its six legal balls — the scorer answered the
   // six-ball prompt with "Continue Over". That extra time is for illegal
@@ -1294,6 +1410,8 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
   logged.appeals = state.appeals;
   logged.pace = state.pace;
   logged.style = state.style;
+  logged.approach = state.approach;
+  logged.bowlEnd = state.bowlEnd;
 
   // team score (never let a negative run-out adjustment push the total below 0)
   state.runs = Math.max(0, state.runs + runs + ext);
@@ -1328,7 +1446,7 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
 
   if (wicket) {
     state.wkts += 1;
-    state.bowl.wkts += 1;
+    if (bowlerCredited(dismissal)) state.bowl.wkts += 1; // never for a run out
     // Which batsman is out: the selection from the Wickets overlay (for a
     // non-striker run-out), else the striker by default.
     const end = outBatsman && outBatsman === state.nonStriker ? "nonStriker" : "striker";
@@ -1336,6 +1454,7 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
     if (!state.dismissed.includes(outName)) state.dismissed.push(outName);
     logged.wicket = true;
     logged.dismissal = dismissal || "Wicket";
+    logged.fielders = fielders.slice();
     logged.outBatsman = outName;
     markBatsmanOut(outName, state.bat[end]?.balls ?? "");
     if (state.wkts < 10) newBatsman(end); // 10th wicket = all out (no new batter)
@@ -1579,6 +1698,70 @@ function renderBowlerSlot(id) {
   sel.disabled = !!state.matchOver;
 }
 
+// ---- Bowling end ------------------------------------------------------------
+// The ground's two ends as named in Ground Master, else NEAR END / FAR END.
+// Overs alternate ends (Laws of Cricket); a bowler replaced mid-over finishes
+// from the same end, so only completeOver flips it. The Toss popup
+// (prototype.js groundBowlEnds) derives the same list: keep the two in step.
+const DEFAULT_BOWL_ENDS = ["FAR END", "NEAR END"];
+
+function groundEndsOf(ground) {
+  const a = String(ground?.end1 || "").trim().toUpperCase();
+  const b = String(ground?.end2 || "").trim().toUpperCase();
+  return a && b && a !== b ? [a, b] : null;
+}
+
+async function loadGroundEnds(match) {
+  if (!match?.groundId || !window.cricketApp?.db?.grounds) return null;
+  try {
+    const grounds = (await window.cricketApp.db.grounds()) || [];
+    return groundEndsOf(grounds.find((g) => g.id === match.groundId));
+  } catch (e) {
+    console.error("load ground ends failed", e);
+    return null;
+  }
+}
+
+function bowlEnds() { return state.groundEnds || DEFAULT_BOWL_ENDS; }
+
+function otherBowlEnd(end) {
+  // An end outside the ground's list (a match coded before its ends were
+  // named) keeps alternating between the defaults until the scorer fixes it.
+  for (const ends of [bowlEnds(), DEFAULT_BOWL_ENDS]) {
+    const i = ends.indexOf(end);
+    if (i >= 0) return ends[1 - i];
+  }
+  return bowlEnds()[0];
+}
+
+function renderBowlEndSlot() {
+  const el = document.getElementById("name-bowlend");
+  if (!el) return;
+  const current = state.bowlEnd || "";
+  const options = bowlEnds().slice();
+  if (current && !options.includes(current)) options.unshift(current);
+  let sel = el.querySelector("select");
+  if (!sel) {
+    el.textContent = "";
+    sel = document.createElement("select");
+    sel.className = "sg-name-select";
+    sel.setAttribute("aria-label", "Bowling end");
+    sel.addEventListener("change", (e) => {
+      state.bowlEnd = e.target.value;
+      scheduleSave();
+      render();
+    });
+    el.appendChild(sel);
+  }
+  const wanted = options.join("\n");
+  if (sel._wanted !== wanted) {
+    sel._wanted = wanted;
+    sel.innerHTML = options.map((o) => `<option>${esc(o)}</option>`).join("");
+  }
+  if (sel.value !== current) sel.value = current;
+  sel.disabled = !!state.matchOver;
+}
+
 // The two batting ends are always dropdowns, so the scorer can correct who is
 // at an end at any time — not only when a wicket has just fallen. The <select>
 // is created once and then updated in place: its options are rewritten only
@@ -1782,7 +1965,7 @@ function completeOver() {
   state.overRunsThisOver = 0;
   state.thisOver = [];
   swapStrike();
-  state.bowlEnd = state.bowlEnd === "FAR END" ? "NEAR END" : "FAR END";
+  state.bowlEnd = otherBowlEnd(state.bowlEnd); // overs alternate ends
   // The over's bowler goes into the history and the slot empties, so the bowler
   // dropdown falls back to its "Select…" placeholder for the next over. Start
   // Over stays blocked until one is picked.
@@ -1843,7 +2026,7 @@ function endInnings() {
   state.log = []; state.overRunsThisOver = 0; state.thisOver = []; state.history = [];
   expandedOvers.clear(); // over numbers restart with the new innings
   state.pendingBatsman = null; state.pendingBowler = false; state.bowlerHistory = [];
-  state.bowlEnd = "FAR END";
+  state.bowlEnd = bowlEnds()[0]; // confirmed in Innings Details
   state.openersRecorded = false; // 2nd-innings openers recorded on its first ball
   state.overStarted = false; state.ballStarted = false; state.overSixAnswered = false;
   setOverButton("Start Over"); setBallButton("Start Ball");
@@ -1869,16 +2052,18 @@ function overlayInningsDetails() {
   const sel = (id, opts, cur) =>
     `<select class="f-select" id="${id}">${["Select", ...opts].map((o) =>
       `<option ${o === cur ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+  const ends = bowlEnds();
+  const startEnd = ends.includes(state.bowlEnd) ? state.bowlEnd : ends[0];
   const end = (v) =>
-    `<label class="ck"><input type="radio" name="id-end" value="${v}"${
-      state.bowlEnd === v ? " checked" : ""}/> ${v}</label>`;
+    `<label class="ck"><input type="radio" name="id-end" value="${esc(v)}"${
+      startEnd === v ? " checked" : ""}/> ${esc(v)}</label>`;
   const body = `
     <div class="innings-details">
       <label class="f-row"><span class="f-label">Team</span><input class="f-input" value="${state.battingCode}" disabled/></label>
       <label class="f-row"><span class="f-label">Opening Batsman (Striker)</span>${sel("id-striker", batsmen, state.striker)}</label>
       <label class="f-row"><span class="f-label">Other Batsman (Non Striker)</span>${sel("id-nonstriker", batsmen, state.nonStriker)}</label>
       <label class="f-row"><span class="f-label">Opening Bowler</span>${sel("id-bowler", bowlers, state.bowler)}</label>
-      <div class="seg-row"><span class="f-label">Bowling End</span>${end("NEAR END")}${end("FAR END")}</div>
+      <div class="seg-row"><span class="f-label">Bowling End</span>${ends.map(end).join("")}</div>
       <div class="btn-row-modal center"><button class="m-btn m-green" id="id-start">Start Innings</button></div>
     </div>`;
   // Not dismissable: the innings must not begin until all three are chosen.
@@ -1895,7 +2080,7 @@ function overlayInningsDetails() {
     state.striker = s;
     state.nonStriker = ns;
     state.bowler = bw;
-    state.bowlEnd = (document.querySelector('input[name="id-end"]:checked') || {}).value || "NEAR END";
+    state.bowlEnd = (document.querySelector('input[name="id-end"]:checked') || {}).value || bowlEnds()[0];
     closeOverlay({ force: true });
     scheduleSave();
     render();
@@ -2014,7 +2199,17 @@ async function refreshBattingStyles() {
 }
 window.addEventListener("focus", refreshBattingStyles);
 
+// The striker the maps were last oriented for. A change ends any review of a
+// past ball: otherwise the pin from that review kept the reviewed batter's
+// artwork up (e.g. a left-hander on strike shown right-handed) until Start Ball.
+let renderedStriker = null;
+
 function render() {
+  if (state.striker !== renderedStriker && !editingBall) {
+    clearReview();
+    reviewMirrored = null;
+  }
+  renderedStriker = state.striker;
   updateFieldOrientation(); // striker may have changed (swap / wicket / new over)
   // The Over button follows state.overStarted, always: it reads "End Over" from
   // the moment the over is started until the over closes — at six legal balls
@@ -2034,7 +2229,7 @@ function render() {
   renderChaseRow();
   renderBatsmanSlot("name-striker", "striker");
   renderBatsmanSlot("name-nonstriker", "nonStriker");
-  setText("name-bowlend", state.bowlEnd);
+  renderBowlEndSlot();
   renderBowlerSlot("name-bowler");
 
   // batting stats
@@ -2348,6 +2543,9 @@ function wireActionButtons() {
       state.staged = null;
       setBallButton("End Ball");
       fillKeypad();
+      // Here, not when the previous ball ended: the bowler, striker (swap,
+      // new batter) and orientation are final only once the ball starts.
+      applyLastInput();
     } else {
       // End Ball — commit whatever was staged (a dot ball if nothing entered).
       commitBall();
@@ -2784,35 +2982,80 @@ function overlayPenalty() {
 
 // ---- Wickets --------------------------------------------------------------
 
+// The fielding side's designated wicketkeeper (Match Registration), the
+// default for a stumping. Empty when the match has none recorded.
+function fieldingKeeper() {
+  const side = state.bowlingTeam || {};
+  const p = (side.playingXIPlayers || []).find((q) => q.id === side.keeperId);
+  return p ? p.name.toUpperCase() : "";
+}
+
+// Everything the app already knows is filled in, not asked for: the bowler is
+// the one bowling this ball, the wicket number follows the score, and the
+// batter out is the striker unless the mode lets the non-striker be out.
 function overlayWickets() {
   const dis = DISMISSALS.map((d) => `<button class="pill-btn" data-dismiss>${d}</button>`).join("");
-  const batOpts = [state.striker, state.nonStriker].map((o) => `<option>${o}</option>`).join("");
   const body = `
     <div class="pill-grid">${dis}</div>
-    <label class="f-row"><span class="f-label">Batsman Out</span><select class="f-select" id="wkt-batsman">${batOpts}</select></label>
-    ${selectEl("Fielder", FIELDERS)}
-    ${selectEl("Bowler", OMAN_BOWLERS)}
-    <label class="f-row"><span class="f-label">Wicket No</span><input class="f-input" value="${state.wkts + 1}" /></label>
+    <div id="wkt-fields"><p class="wkt-hint">Choose how the batter got out.</p></div>
     <div class="btn-row-modal">
       <button class="m-btn m-green" id="wkt-save">Save Wicket</button>
-      <button class="m-btn m-red" data-close>Delete</button>
+      <button class="m-btn m-red" data-close>Cancel</button>
     </div>`;
   openOverlay(popupShell("WICKETS", body));
   const root = overlayRoot();
+  const fieldsEl = document.getElementById("wkt-fields");
   let dismissal = null;
+
+  const fixed = (label, value) =>
+    `<label class="f-row"><span class="f-label">${label}</span><input class="f-input" value="${esc(value)}" disabled /></label>`;
+  const pick = (label, id, options, selected) =>
+    `<label class="f-row"><span class="f-label">${label}</span><select class="f-select" id="${id}">${
+      ["", ...options].map((o) => `<option value="${esc(o)}"${o && o === selected ? " selected" : ""}>${o ? esc(o) : "Select"}</option>`).join("")
+    }</select></label>`;
+
+  function renderFields() {
+    const rule = DISMISSAL_RULES[dismissal] || { bowler: true, fielders: 0 };
+    const bowler = bowlerPlainName(state.bowler);
+    const rows = [];
+    rows.push(rule.eitherEnd
+      ? pick("Batter Out", "wkt-batsman", [state.striker, state.nonStriker], state.striker)
+      : fixed("Batter Out", state.striker));
+    if (rule.bowler) rows.push(fixed("Bowler", bowler));
+    if (dismissal === "Caught") rows.push(pick("Caught By", "wkt-f1", FIELDERS, ""));
+    if (dismissal === "Caught & Bowled") rows.push(fixed("Caught By", bowler));
+    if (dismissal === "Stumped") rows.push(pick("Stumped By", "wkt-f1", FIELDERS, fieldingKeeper()));
+    if (dismissal === "Run Out") {
+      rows.push(pick("Run Out By", "wkt-f1", FIELDERS, ""));
+      rows.push(pick("Second Fielder (optional)", "wkt-f2", FIELDERS, ""));
+    }
+    rows.push(fixed("Wicket No", String(state.wkts + 1)));
+    fieldsEl.innerHTML = rows.join("");
+  }
+
   root.querySelectorAll("[data-dismiss]").forEach((b) => b.addEventListener("click", () => {
     root.querySelectorAll("[data-dismiss]").forEach((x) => x.classList.remove("active"));
     b.classList.add("active");
     dismissal = b.textContent.trim();
+    renderFields();
   }));
   document.getElementById("wkt-save")?.addEventListener("click", () => {
     // Stage the wicket onto the current ball; it commits when End Ball is pressed
     // (so any runs on the same delivery, e.g. a run-out, can still be entered).
     if (!state.ballStarted) { flash(document.getElementById("btn-ball")); toast("Start the ball first"); return; }
     if (!dismissal) { toast("Select a dismissal type"); return; }
-    const outBatsman = document.getElementById("wkt-batsman")?.value || state.striker;
+    const value = (id) => document.getElementById(id)?.value || "";
+    const f1 = value("wkt-f1"), f2 = value("wkt-f2");
+    if (DISMISSAL_RULES[dismissal]?.fielders && !f1) {
+      flash(document.getElementById("wkt-f1"));
+      toast(`Select who ${dismissal === "Caught" ? "took the catch" : dismissal === "Stumped" ? "made the stumping" : "ran the batter out"}`);
+      return;
+    }
+    if (f2 && f2 === f1) { toast("Choose two different fielders"); return; }
+    const outBatsman = value("wkt-batsman") || state.striker;
+    const fielders = dismissal === "Caught & Bowled" ? [bowlerPlainName(state.bowler)] : [f1, f2].filter(Boolean);
     closeOverlay();
-    stageDelivery({ wicket: true, outBatsman, dismissal });
+    stageDelivery({ wicket: true, outBatsman, dismissal, fielders });
     toast(`${dismissal} staged — press End Ball to confirm`);
   });
 }
@@ -2925,7 +3168,7 @@ function overlayScorecard() {
       <thead><tr><th class="ta-l">Player Name</th><th>Over</th><th>Runs</th><th>Mdn</th><th>DB</th><th>Wkts</th><th>Wd</th><th>Nb</th><th>B 4's</th><th>B 6's</th><th>Econ</th></tr></thead>
       <tbody>${bowlRows}</tbody>
     </table>`;
-  openOverlay(popupShell("MATCH REPORT", body, true));
+  openOverlay(popupShell("MATCH SCORECARD", body, true));
 }
 
 // ---- Match Events module (full screen, left nav) --------------------------
@@ -4364,7 +4607,7 @@ function applyMatch(match) {
     || xi.find((p) => p !== striker);
   state.striker = (striker && striker.name.toUpperCase()) || "BATSMAN 1";
   state.nonStriker = (nonStriker && nonStriker.name.toUpperCase()) || "BATSMAN 2";
-  state.bowlEnd = "FAR END";
+  state.bowlEnd = match.openingBowlEnd || bowlEnds()[0]; // chosen in the Toss popup
   const firstBowler = bxi.find((p) => p.id === match.openingBowlerId)
     || bxi.find((p) => p.bowlingType) || bxi[0];
   state.bowler = bowlerLabel(firstBowler) || "BOWLER";
@@ -4410,6 +4653,7 @@ function serializeState() {
     battingCode: state.battingCode, teamA: state.teamA, teamB: state.teamB,
     runs: state.runs, wkts: state.wkts, over: state.over, ball: state.ball,
     pace: state.pace, style: state.style,
+    entryMode: state.entryMode, approach: state.approach,
     striker: state.striker, nonStriker: state.nonStriker,
     bowler: state.bowler, bowlEnd: state.bowlEnd,
     bat: state.bat, bowl: state.bowl, log: state.log,
@@ -4421,7 +4665,7 @@ function serializeState() {
     // mid-over came back with the button on "Start Over" — pressing it would
     // have re-opened an over that was never closed. Only the over flag is kept;
     // a half-entered ball (pending/staged) is never persisted, so ballStarted is
-    // deliberately reset on resume (see loadMatchIntoState).
+    // deliberately reset on resume (see applyMatch).
     overStarted: state.overStarted,
     // …and whether the six-legal-balls prompt for that over has been answered
     // with "continue", so a resume mid-over does not re-ask on the next ball.
@@ -4496,12 +4740,19 @@ function syncToggles() {
     b.classList.toggle("active", toggleValue(b) === state.pace));
   document.querySelectorAll('.toggle[data-group="style"]').forEach((b) =>
     b.classList.toggle("active", toggleValue(b) === state.style));
+  document.querySelectorAll('input[name="ds"]').forEach((el) => {
+    el.checked = el.value === state.entryMode;
+  });
+  setApproach(state.approach);
 }
 
 async function boot() {
   await loadMasters();
   const match = await loadMatchContext();
-  if (match) applyMatch(match);
+  if (match) {
+    state.groundEnds = await loadGroundEnds(match); // applyMatch needs the ends
+    applyMatch(match);
+  }
 
   renderBowlGrid();
   renderBatGrid();

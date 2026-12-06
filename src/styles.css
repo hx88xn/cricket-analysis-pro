@@ -1680,6 +1680,14 @@ body.edit-mode .app { outline: 2px solid rgba(240, 199, 97, 0.5); outline-offset
   text-transform: uppercase;
   color: var(--text-soft);
 }
+
+/* Wickets popup: prompt shown until a dismissal type is chosen. */
+.wkt-hint {
+  margin: 10px 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .f-input, .f-select, .f-textarea {
   flex: 1;
   min-width: 0;
