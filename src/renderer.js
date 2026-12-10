@@ -53,7 +53,7 @@ let SHOT_TYPES = {
 function getKeypadKeys() {
   return [
     { label: "Wicket", type: "wicket", cls: "kb-wicket", caret: true, group: "wicket" },
-    { label: "Pen", type: "pen", ext: "P", cls: "kb-ext", group: "ext" },
+    { label: "Penalty", type: "pen", ext: "P", cls: "kb-ext", group: "ext" },
     { label: "W", type: "ext", ext: "WD", cls: "kb-ext", group: "ext" },
     { label: "NB", type: "ext", ext: "NB", cls: "kb-ext", group: "ext" },
     { label: "LB", type: "ext", ext: "LB", cls: "kb-ext", group: "ext" },
@@ -405,6 +405,7 @@ function syncExpandArrow(id, hasMore, expanded) {
 }
 
 function fillKeypad() {
+  syncEventMarks();
   const el = document.getElementById("keypad");
   if (!el) return;
   el.innerHTML = "";
@@ -422,8 +423,9 @@ function fillKeypad() {
     else b.textContent = k.label;
     // Keep the staged delivery's key highlighted until the ball is committed.
     const isRunKey = k.type === "run" || k.type === "run4" || k.type === "run6";
-    if (staged && ((staged.type === "run" && isRunKey && k.val === staged.val)
-        || (staged.type === "ext" && (k.type === "ext" || k.type === "pen") && k.ext === staged.ext))) {
+    // A run and an extra can be staged together (W then 2), so both stay lit.
+    if (staged && ((isRunKey && staged.run === k.val)
+        || ((k.type === "ext" || k.type === "pen") && k.ext === staged.ext))) {
       b.classList.add("staged");
     }
     if (k.disabled) {
@@ -578,7 +580,7 @@ function wagonRegion(x, y) {
   if (Math.hypot(dx, dy) < 32) return "";      // too close to the batsman
   let a = (Math.atan2(dx, -dy) * 180) / Math.PI; // 0 = straight up, clockwise
   if (a < 0) a += 360;
-  // on the mirrored (right-hander) wagon wheel the sectors swap sides
+  // on the flipped wagon wheel artwork the sectors swap sides
   if (state.fieldMirrored) a = (360 - a) % 360;
   return WAGON_REGIONS[Math.floor(a / 45) % 8];
 }
@@ -744,6 +746,12 @@ function exitBallInputEdit() {
 // The mini player (#camera-preview) doubles as a clip player: when a logged
 // ball is selected, its saved recording is loaded here with playback controls.
 let ballClipUrl = null;
+let reviewingClip = false; // a logged ball's clip is on screen (LIVE button shown)
+
+// The video loaded with LS keeps its own URL and position, so replaying a ball
+// clip and going back to live resumes the match video where it was.
+let loadedVideoUrl = null;
+let loadedVideoTime = 0;
 
 // Path of a video loaded from disk with LS, while it is on screen. When this is
 // set, Start Capture cuts a segment out of THIS file (by playback time, via
@@ -755,7 +763,7 @@ let loadedVideoPath = null;
 // device chosen in video settings is always shown; recording (Start Capture)
 // just attaches a MediaRecorder to this same stream — see wireCapture().
 let previewStream = null;
-let previewDeviceId = null; // device the current preview stream was opened with
+let previewDeviceId = null; // device|resolution the current preview stream was opened with
 
 // Attach the live preview stream to the video element (idle, muted, no
 // controls). No-op if the preview isn't running yet.
@@ -778,7 +786,7 @@ async function startPreview() {
   if (state.capturing) return; // don't disturb the stream while recording
   let cfg = {};
   try { cfg = (await window.cricketApp?.getConfig?.()) || {}; } catch { /* ignore */ }
-  const wantDevice = cfg.cameraDeviceId || "";
+  const wantDevice = `${cfg.cameraDeviceId || ""}|${cfg.videoResolution || ""}`;
   if (previewStream && previewStream.active && previewDeviceId === wantDevice) {
     // already previewing the right device — just make sure it's on screen
     if (!document.getElementById("camera-preview")?.src) {
@@ -801,7 +809,7 @@ async function startPreview() {
 async function showBallVideo(r) {
   const video = document.getElementById("camera-preview");
   if (!video || state.capturing) return; // never interrupt a live capture
-  const m = /^(\d+)\.(\d+)/.exec(String(r?.num || ""));
+  const m = /^(\d+)\.(\d+)/.exec(r ? clipKeyOf(r) : "");
   if (!m || !state.recordingFolder || !window.cricketApp?.getBallClip) { hideBallVideo(); return; }
   try {
     const res = await window.cricketApp.getBallClip(
@@ -809,7 +817,9 @@ async function showBallVideo(r) {
     if (state.capturing) return;          // a capture may have started during await
     if (!res?.ok || !res.bytes) { hideBallVideo(); return; }
     if (ballClipUrl) URL.revokeObjectURL(ballClipUrl);
+    if (!reviewingClip && loadedVideoUrl) loadedVideoTime = video.currentTime || loadedVideoTime;
     ballClipUrl = URL.createObjectURL(new Blob([res.bytes], { type: res.mime || "video/webm" }));
+    setReviewingClip(true);
     video.srcObject = null;
     video.src = ballClipUrl;
     video.muted = false;
@@ -821,19 +831,51 @@ async function showBallVideo(r) {
   }
 }
 
-// Return the mini player to its idle (no-clip) state and hide the controls.
-function hideBallVideo() {
+function setReviewingClip(on) {
+  reviewingClip = on;
+  document.querySelectorAll("[data-live]").forEach((b) => {
+    b.hidden = !on;
+    b.innerHTML = loadedVideoUrl ? "&#9654; BACK TO MATCH VIDEO" : "&#9679; LIVE";
+  });
+}
+
+// Leave a ball clip and go back to the live source: the video loaded with LS
+// (resumed where it was) or else the camera. Resolves once the match video is
+// back at its position, because Start Capture marks its in-point from there.
+function returnToLive() {
   const video = document.getElementById("camera-preview");
-  if (!video) return;
-  video.controls = false;
   if (ballClipUrl) { URL.revokeObjectURL(ballClipUrl); ballClipUrl = null; }
-  if (!state.capturing) {
-    video.removeAttribute("src");
-    video.muted = true;
-    // Return to the live camera feed rather than a blank player.
-    if (previewStream && previewStream.active) showLivePreview(video);
-    else video.load();
+  setReviewingClip(false);
+  if (!video || state.capturing) return Promise.resolve();
+  if (loadedVideoUrl) {
+    video.srcObject = null;
+    video.src = loadedVideoUrl;
+    video.controls = true;
+    video.muted = false;
+    const closeBtn = document.getElementById("btn-video-close");
+    if (closeBtn) closeBtn.hidden = false;
+    return new Promise((resolve) => {
+      const done = () => {
+        video.removeEventListener("loadedmetadata", seek);
+        video.removeEventListener("error", done);
+        resolve();
+      };
+      const seek = () => { video.currentTime = loadedVideoTime; done(); };
+      video.addEventListener("loadedmetadata", seek, { once: true });
+      video.addEventListener("error", done, { once: true }); // never leave Start Capture waiting
+    });
   }
+  video.controls = false;
+  video.removeAttribute("src");
+  video.muted = true;
+  if (previewStream && previewStream.active) showLivePreview(video);
+  else { video.load(); startPreview(); }
+  return Promise.resolve();
+}
+
+// A ball without a clip: show the live source rather than a blank player.
+function hideBallVideo() {
+  returnToLive();
 }
 
 function nearestWagonLine(x, y) {
@@ -1189,10 +1231,7 @@ function handleKeypad(k, btn, e) {
     return;
   }
   if (k.type === "pen") {
-    // Penalty runs awarded to the batting side (5 by default), recorded as an
-    // extra on the current ball.
-    stageDelivery({ runs: 0, ext: 5, extLabel: "P", legal: true }, { type: "ext", ext: "P" });
-    flash(btn);
+    overlayPenalty();
     return;
   }
   if (k.type === "run4" || k.type === "run6") {
@@ -1222,7 +1261,8 @@ function handleKeypad(k, btn, e) {
 // Stage a plain run value (boundary flag distinguishes a hit-to-the-rope 4/6
 // from one run along the ground, which affects the batter's 4s/6s tally).
 function stageRun(val, boundary) {
-  stageDelivery({ runs: val, ext: 0, boundary, legal: true }, { type: "run", val });
+  const extType = state.pending?.extType || "";
+  stageDelivery({ ran: val, ranBoundary: boundary, ...deliveryScore(extType, val, boundary, state.pending?.penaltyRuns) }, { run: val });
   // Auto End Ball (Configuration → Coding Preferences): entering a run commits
   // the delivery immediately. Extras/wickets still stage until End Ball so runs
   // can be combined on the same ball.
@@ -1292,13 +1332,36 @@ function openKeypadMenu(btn, build) {
 }
 
 function handleExtra(ext) {
-  // NB / WD = 1 extra run (default, editable via the ball-edit overlay; a no-ball
-  //           may also go for a boundary), ball is NOT legal (re-bowled).
-  // LB / B  = bye runs (default 1, editable), ball IS legal and counts.
-  if (ext === "NB" || ext === "WD") {
-    stageDelivery({ runs: 0, ext: 1, extLabel: ext, legal: false }, { type: "ext", ext });
-  } else if (ext === "LB" || ext === "B") {
-    stageDelivery({ runs: 0, ext: 1, extLabel: ext, legal: true, bye: true }, { type: "ext", ext });
+  if (["WD", "NB", "LB", "B"].includes(ext)) stageExtra(ext);
+}
+
+// The extra type and the runs are keyed separately and in either order (W then
+// 2, or 2 then W), so the scoring fields are rebuilt from both on every key.
+// Pressing the same extra key again takes it off.
+function stageExtra(ext, penaltyRuns) {
+  const p = state.pending || {};
+  const extType = p.extType === ext && ext !== "P" ? "" : ext;
+  const pen = penaltyRuns ?? p.penaltyRuns;
+  stageDelivery({ extType, penaltyRuns: pen, ...deliveryScore(extType, p.ran || 0, !!p.ranBoundary, pen) }, { ext: extType });
+}
+
+// Laws of Cricket scoring for one delivery, from its extra type and the runs
+// keyed with it (`ran`; a boundary is 4 or 6):
+//   WD    every run is a wide: 1 + ran extras, nothing to the batter, not legal.
+//   NB    1 no-ball extra; ran is off the bat, credited to the batter; not legal.
+//   LB/B  ran are (leg-)byes (1 if none keyed); legal, nothing to the batter.
+//   P     penalty runs (5 unless the scorer sets another number) to the batting
+//         side, on top of any runs off the bat.
+// `runs` is always bat runs and `ext` the extras total — the encoding extNum()
+// here and parseExt() in prototype.js read ("WD3" = three wides).
+function deliveryScore(extType, ran, boundary, penaltyRuns = 5) {
+  switch (extType) {
+    case "WD": return { runs: 0, ext: 1 + ran, extLabel: "WD", legal: false, bye: false, boundary: false };
+    case "NB": return { runs: ran, ext: 1, extLabel: "NB", legal: false, bye: false, boundary };
+    case "LB":
+    case "B": return { runs: 0, ext: ran || 1, extLabel: extType, legal: true, bye: true, boundary: false };
+    case "P": return { runs: ran, ext: Number(penaltyRuns) || 5, extLabel: "P", legal: true, bye: false, boundary };
+    default: return { runs: ran, ext: 0, extLabel: "", legal: true, bye: false, boundary };
   }
 }
 
@@ -1311,7 +1374,8 @@ function stageDelivery(params, keyMark) {
   state.pending = { ...(state.pending || { runs: 0, ext: 0, legal: true }), ...params };
   // keep the wagon-line colour in sync with the staged run value
   if (typeof params.runs === "number") state.pendingRuns = params.runs;
-  if (keyMark) { state.staged = keyMark; fillKeypad(); }
+  if (keyMark) { state.staged = { ...state.staged, ...keyMark }; fillKeypad(); }
+  syncEventMarks();
   setBallButton("End Ball ✓"); // signal a delivery is queued for this ball
 }
 
@@ -1357,6 +1421,23 @@ function shortName(name) {
   return (name || "").split(" ").slice(0, 2).join(" ");
 }
 
+// Extras cell of a log row: "WD3", "NB", "LB2", "P5", plus "OTn" for an
+// overthrow. A bare "P" decodes as 5 (parseExt), so a penalty keeps its number.
+function extCell(extLabel, ext, overthrow = 0) {
+  const otLabel = overthrow ? `OT${overthrow}` : "";
+  return extLabel ? `${extLabel}${ext > 1 || extLabel === "P" ? ext : ""}${otLabel}` : (otLabel || ext);
+}
+
+// Ball-by-ball tag (This Over strip): B4/B6 boundaries, plain runs, WD/NB with
+// the runs run on them ("WD+2"), byes as "2lb".
+function ballTally({ runs, ext, extLabel, legal, bye, boundary }) {
+  const ranRuns = bye ? ext : extLabel === "WD" ? Math.max(0, ext - 1) : runs;
+  if (!legal) return `${extLabel}${ranRuns > 0 ? `+${ranRuns}` : ""}`;
+  if (bye) return `${ext || 1}${extLabel.toLowerCase()}`;
+  if (boundary) return `B${runs}`;
+  return String(runs);
+}
+
 function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = false, wicket = false, extLabel = "", overthrow = 0, rbw = 0, outBatsman = null, dismissal = "", fielders = [] }) {
   if (!ballInputAllowed()) return; // over + ball must be started first
   // The over already holds its six legal balls — the scorer answered the
@@ -1376,8 +1457,7 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
   // Over-throw is an external parameter: it is recorded against the ball for
   // analysis but does NOT add to the score (see below), so it only annotates
   // the extras column.
-  const otLabel = overthrow ? `OT${overthrow}` : "";
-  const extCol = extLabel ? `${extLabel}${ext > 1 ? ext : ""}${otLabel}` : (otLabel || ext);
+  const extCol = extCell(extLabel, ext, overthrow);
   state.log.push(row(
     ballNum,
     shortName(state.bowler),
@@ -1396,7 +1476,8 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
   logged.pitch = (state.pitchInputs || []).slice();
   // Wagon/pitch coords are raw screen space, and the artwork mirrors with the
   // striker's handedness — record which orientation this ball was coded in so
-  // reports can normalise (true = right-hander / flipped field artwork).
+  // reports can normalise (true = field-map-flipped.png artwork, a left-hander
+  // since the handedness fix; right-handers before it).
   logged.mirrored = !!state.fieldMirrored;
   // also persist the coding context so the ball can be fully reviewed later
   logged.tags = { ...state.tags };
@@ -1412,12 +1493,29 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
   logged.style = state.style;
   logged.approach = state.approach;
   logged.bowlEnd = state.bowlEnd;
+  // The clip of this delivery is saved under this number (see captureLabel).
+  // Kept on the ball so inserting/removing balls can renumber the over without
+  // pointing a ball at another delivery's video.
+  logged.clipKey = ballNum;
 
   // team score (never let a negative run-out adjustment push the total below 0)
   state.runs = Math.max(0, state.runs + runs + ext);
 
-  // batter credit (byes/extras don't credit the batter; never credit negatives)
-  if (!bye && legal) {
+  // Runs the batters physically ran decide the strike: wides beyond the first
+  // and (leg-)byes are run too, not just runs off the bat.
+  const ranRuns = bye ? ext : extLabel === "WD" ? Math.max(0, ext - 1) : runs;
+  const noBall = extLabel === "NB";
+
+  // batter credit (byes/extras don't credit the batter; never credit negatives).
+  // A no-ball counts as a ball faced and its runs off the bat are the batter's;
+  // a wide is neither.
+  if (noBall) {
+    const s = state.bat.striker;
+    s.runs += Math.max(0, runs);
+    s.balls += 1;
+    if (boundary && runs === 4) s.fours += 1;
+    if (boundary && runs === 6) s.sixes += 1;
+  } else if (!bye && legal) {
     const s = state.bat.striker;
     s.runs += Math.max(0, runs);
     s.balls += 1;
@@ -1427,19 +1525,15 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
     state.bat.striker.balls += 1; // legal bye still a ball faced
   }
 
-  // bowler figures (concedes everything except byes/leg-byes; run-outs not negative)
-  state.bowl.runs += Math.max(0, runs) + (bye ? 0 : ext);
+  // bowler figures (concedes everything except byes/leg-byes and penalty runs;
+  // run-outs not negative)
+  state.bowl.runs += Math.max(0, runs) + (bye || extLabel === "P" ? 0 : ext);
   if (legal) state.bowl.balls += 1;
 
   // over running tally — standard ball-by-ball tags: W (wicket), B4/B6 (boundary
   // four/six), the plain number for ran runs, WD/NB (+ runs off the bat) for
   // illegal balls, byes/leg-byes as e.g. 2b / 1lb.
-  let tally;
-  if (wicket) tally = "W";
-  else if (!legal) tally = `${extLabel}${runs > 0 ? `+${runs}` : ""}`;
-  else if (bye) tally = `${ext || 1}${extLabel.toLowerCase()}`;
-  else if (boundary) tally = `B${runs}`;
-  else tally = String(runs);
+  const tally = wicket ? "W" : ballTally({ runs, ext, extLabel, legal, bye, boundary });
   state.thisOver.push(tally);
   logged.tally = tally; // reused by the full-innings ball-by-ball strip
   state.overRunsThisOver += runs + ext;
@@ -1466,7 +1560,7 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
 
   if (legal && !allOut) {
     state.ball += 1;
-    if (runs % 2 === 1) swapStrike();
+    if (ranRuns % 2 === 1) swapStrike();
     // Six legal balls are in. The over is NOT closed automatically: the scorer
     // is asked whether to end it or keep it open (a mis-scored delivery still
     // to be corrected needs the over to stay open). Skipped while the End Over
@@ -1477,8 +1571,8 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
     // limit like 5.4 ends the innings part-way through the 6th over.
     if (ballsBowled() >= maxBalls()) oversUp = true;
   } else if (!allOut) {
-    // no-ball / wide: same striker, odd runs off the bat still rotate
-    if (runs % 2 === 1) swapStrike();
+    // no-ball / wide: same striker unless the batters ran an odd number
+    if (ranRuns % 2 === 1) swapStrike();
   }
 
   // ball ended: wipe this ball's wagon line + pitch dots (already saved above),
@@ -1928,11 +2022,13 @@ function syncSquadPools() {
     [state.battingTeam, state.bowlingTeam] = [bowl0, bat0];
   }
   const bat = state.battingTeam, bowl = state.bowlingTeam;
-  state.bowlPlayers = bowl.playingXIPlayers || [];
+  const xi = bowl.playingXIPlayers || [];
+  state.bowlPlayers = xi;
   CANADA = namesOf(bat.playingXIPlayers);
-  const pool = (bowl.playingXIPlayers || []).filter((p) => p.bowlingType);
-  OMAN_BOWLERS = namesOf(pool.length ? pool : bowl.playingXIPlayers);
-  FIELDERS = namesOf(bowl.playingXIPlayers);
+  // Any fielder may bowl. Players with a bowling type in the master are listed
+  // first; the rest follow so a part-timer without one can still be picked.
+  OMAN_BOWLERS = namesOf([...xi.filter((p) => p.bowlingType), ...xi.filter((p) => !p.bowlingType)]);
+  FIELDERS = namesOf(xi);
 }
 
 function swapBattingSides() {
@@ -2133,15 +2229,16 @@ function undo() {
 function setText(id, txt) { const el = document.getElementById(id); if (el) el.textContent = txt; }
 
 // ---- Field orientation (striker handedness) --------------------------------
-// The wagon wheel and the pitch map are drawn from OPPOSITE viewpoints: the
-// wheel looks out toward the bowler (third man / fine leg sit behind the
-// batsman, at the top), while the pitch map looks back down the pitch at the
-// batsman. The same striker therefore mirrors them in opposite directions, so
-// they cannot share one flag — doing that left one of the two inverted for
-// every striker, whichever way the flag was set.
-//   left-handed  → field-map.png          + pitch-map-flipped.png
-//   right-handed → field-map-flipped.png  + pitch-map.png
-// Either way the two agree on which screen side the off side is.
+// Both maps are drawn with the batter at the top and the bowler at the bottom,
+// where a right-hander's off side is on the LEFT of the screen (on TV from
+// behind the bowler, a right-hander's slips are on the left). The two artwork
+// files were drawn the opposite way round to each other, so each handedness
+// uses one plain and one flipped file:
+//   right-handed → field-map.png          + pitch-map-flipped.png  (off side left)
+//   left-handed  → field-map-flipped.png  + pitch-map.png          (off side right)
+// state.fieldMirrored / a ball's `mirrored` mean "field-map-flipped.png was
+// on screen"; the pitch map is then pitch-map.png. Reports normalise on that
+// artwork flag, so balls coded under either mapping read back correctly.
 function strikerLeftHanded() {
   const xi = state.battingTeam?.playingXIPlayers || [];
   const p = xi.find((q) => (q.name || "").toUpperCase() === (state.striker || "").toUpperCase());
@@ -2169,14 +2266,13 @@ function updateFieldOrientation() {
   // state.fieldMirrored tracks the WAGON WHEEL — it also drives the wagon
   // sector maths (wagonRegion) and fielding placements (placementPoint), which
   // must follow the wheel's artwork, not the pitch map's.
-  const mirrored = reviewMirrored !== null ? reviewMirrored : !strikerLeftHanded();
-  const leftHanded = !mirrored;
+  const mirrored = reviewMirrored !== null ? reviewMirrored : strikerLeftHanded();
   if (state.fieldMirrored === mirrored) return;
   state.fieldMirrored = mirrored;
   const field = document.querySelector(".field-map-img");
   if (field) field.src = mirrored ? "assets/field-map-flipped.png" : "assets/field-map.png";
   const pitch = document.querySelector(".pitch-map-img");
-  if (pitch) pitch.src = leftHanded ? "assets/pitch-map-flipped.png" : "assets/pitch-map.png";
+  if (pitch) pitch.src = mirrored ? "assets/pitch-map.png" : "assets/pitch-map-flipped.png";
 }
 
 // Batting styles can be edited in the masters (player editor) while this
@@ -2203,8 +2299,25 @@ window.addEventListener("focus", refreshBattingStyles);
 // past ball: otherwise the pin from that review kept the reviewed batter's
 // artwork up (e.g. a left-hander on strike shown right-handed) until Start Ball.
 let renderedStriker = null;
+let renderedBowler = null;
+
+// Open the Fast or Spin bowl-type tab that matches the bowler's master record.
+// The type is read from the label's spec suffix ("NAME -R SPIN", built by
+// bowlerLabel); a bowler with no type in the master leaves the tab alone.
+function syncPaceToBowler() {
+  const spec = String(state.bowler || "").split(" -")[1] || "";
+  const pace = /\bSPIN\b/.test(spec) ? "Spin" : /\bFAST\b/.test(spec) ? "Fast" : "";
+  if (!pace || pace === state.pace || !BOWL_TYPES[pace]) return;
+  state.pace = pace;
+  state.bowlExpanded = false;
+  document.querySelectorAll('.toggle[data-group="pace"]').forEach((b) =>
+    b.classList.toggle("active", toggleValue(b) === pace));
+  renderBowlGrid();
+}
 
 function render() {
+  if (state.bowler !== renderedBowler && !editingBall) syncPaceToBowler();
+  renderedBowler = state.bowler;
   if (state.striker !== renderedStriker && !editingBall) {
     clearReview();
     reviewMirrored = null;
@@ -2570,6 +2683,21 @@ function openValuePickerMenu(btn, values, onPick) {
       menu.appendChild(b);
     });
   });
+}
+
+// Overthrow / RBW show the value staged on this ball (lit, e.g. "Overthrow +2")
+// until it is committed; 0 means none, so the button reads plain again.
+function syncEventMarks() {
+  const mark = (id, label, value) => {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    const on = !!value;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+    btn.textContent = on ? `${label} ${value > 0 ? "+" : "−"}${Math.abs(value)}` : label;
+  };
+  mark("btn-overthrow", "Overthrow", Number(state.pending?.overthrow) || 0);
+  mark("btn-rbw", "RBW", Number(state.pending?.rbw) || 0);
 }
 
 function setAppeals(on) {
@@ -2959,24 +3087,45 @@ const PENALTY_REASONS = [
   "Time wasting by fielding side", "Fielder damaging the pitch",
 ];
 
+// Opened from the Pen key. Penalty runs awarded to the batting side are added
+// to the current ball's score; an award to the fielding side counts toward that
+// side's own innings, so here it is recorded (Umpire report) but not scored.
 function overlayPenalty() {
   const body = `
     <div class="seg-row center"><div class="seg"><button class="seg-btn active" data-pen-side="Batting">Batting</button><button class="seg-btn" data-pen-side="Bowling">Bowling</button></div></div>
+    <label class="f-row"><span class="f-label">Penalty Runs</span><input class="f-input" id="pen-runs" type="number" min="1" max="20" value="5" /></label>
+    <p class="wkt-hint" id="pen-hint">Awarded to the batting side: added to this ball's score.</p>
     <div class="penalty-list">
       ${PENALTY_REASONS.map((p, i) => `<div class="penalty-row"><label class="ck"><input type="checkbox" data-pen="${i}"/></label> ${p}</div>`).join("")}
     </div>
     <div class="btn-row-modal center"><button class="m-btn m-green" id="pen-save">Save</button><button class="m-btn m-yellow" data-close>Clear</button></div>`;
   openOverlay(popupShell("PENALTY", body));
   wireSeg();
+  const side = () => document.querySelector(".seg-btn.active[data-pen-side]")?.dataset.penSide || "Batting";
+  document.querySelectorAll("[data-pen-side]").forEach((b) => b.addEventListener("click", () => {
+    document.getElementById("pen-hint").textContent = side() === "Batting"
+      ? "Awarded to the batting side: added to this ball's score."
+      : "Awarded to the fielding side: recorded for the match, not added to this innings' score.";
+  }));
   document.getElementById("pen-save")?.addEventListener("click", () => {
     const reasons = [...document.querySelectorAll("[data-pen]:checked")]
       .map((c) => PENALTY_REASONS[Number(c.dataset.pen)]);
     if (!reasons.length) { toast("Select at least one reason"); return; }
-    const side = document.querySelector(".seg-btn.active[data-pen-side]")?.dataset.penSide || "Batting";
-    state.penalties.push({ side, reasons, over: `${state.over}.${state.ball}`, innings: state.innings });
+    const runs = Math.round(Number(document.getElementById("pen-runs").value));
+    if (!(runs >= 1 && runs <= 20)) { flash(document.getElementById("pen-runs")); toast("Enter penalty runs between 1 and 20"); return; }
+    const awardedTo = side();
+    if (awardedTo === "Batting" && !state.ballStarted) {
+      flash(document.getElementById("btn-ball")); toast("Start the ball first — batting-side penalty runs go on a ball"); return;
+    }
+    state.penalties.push({ side: awardedTo, runs, reasons, over: `${state.over}.${state.ball}`, innings: state.innings });
     scheduleSave();
     closeOverlay();
-    toast("Penalty saved");
+    if (awardedTo === "Batting") {
+      stageExtra("P", runs);
+      toast(`${runs} penalty run${runs === 1 ? "" : "s"} staged — press End Ball to confirm`);
+    } else {
+      toast("Penalty recorded for the fielding side");
+    }
   });
 }
 
@@ -3077,38 +3226,61 @@ function overlayUmpire(name) {
   openOverlay(popupShell("UMPIRE DECISION", body));
 }
 
+// Bowling Compute: each bowler's figures in the innings in progress, from the
+// ball log (scoring.js bowlingCard). Speeds are not recorded, so none is shown.
 function overlayBowlCompute() {
-  const rows = OMAN_BOWLERS.map((b, i) => {
-    const ov = (Math.random() * 4 + 0.2).toFixed(1);
-    const rn = Math.floor(Math.random() * 30 + 4);
-    const wk = Math.floor(Math.random() * 3);
-    const eco = (rn / (parseFloat(ov) || 1)).toFixed(2);
-    return `<tr><td>${b}</td><td>${ov}</td><td>${rn}</td><td>${wk}</td><td>${eco}</td><td>${(Math.random()*140+110).toFixed(0)} kph</td></tr>`;
-  }).join("");
+  const card = bowlingCard(state.log);
+  const rows = card.map((r) => `<tr>
+      <td class="ta-l">${esc(r.name)}</td><td>${r.overs}</td><td>${r.maidens}</td><td>${r.runs}</td><td>${r.wkts}</td>
+      <td>${num(r.econ)}</td><td>${r.wkts ? num(r.avg) : "—"}</td><td>${r.wkts ? num(r.srate, 1) : "—"}</td>
+      <td>${r.dots}</td><td>${num(r.dbPct, 1)}</td><td>${r.wides}</td><td>${r.noballs}</td><td>${r.fours}</td><td>${r.sixes}</td>
+    </tr>`).join("");
   const body = `
-    <table class="data-table">
-      <thead><tr><th>Bowler</th><th>Overs</th><th>Runs</th><th>Wkts</th><th>Econ</th><th>Avg Speed</th></tr></thead>
-      <tbody>${rows}</tbody>
+    <div class="sc-section-head">${esc(teamFullName(state.bowlingTeam, state.teamB))} — Bowling, ${inningsLabel()}</div>
+    <table class="data-table sc-table">
+      <thead><tr><th class="ta-l">Bowler</th><th>Overs</th><th>Mdns</th><th>Runs</th><th>Wkts</th><th>Econ</th><th>Avg</th><th>S/R</th><th>Dots</th><th>Dot %</th><th>Wd</th><th>Nb</th><th>4s</th><th>6s</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="14" class="muted">No balls bowled in this innings yet.</td></tr>`}</tbody>
     </table>`;
   openOverlay(popupShell("BOWLING COMPUTE", body, true));
 }
 
 // ---- Over Comparison ------------------------------------------------------
 
+// Over Comparison: the two innings over by over — bowler, score at the end of
+// the over, runs in it, run rate and the run rate of the last five overs
+// (RR/5) — plus, for the chase, what is still needed after each over.
 function overlayOverComp() {
-  let r1 = 0;
+  const inns = scorecardInnings();
+  const first = inns[0], second = inns[1] || null;
+  const summary = (log) => {
+    let runs = 0, wkts = 0, balls = 0;
+    const perOver = overAgg(log);
+    return perOver.map((o, i) => {
+      runs += o.runs; wkts += o.wkts; balls += o.balls;
+      const last5 = perOver.slice(Math.max(0, i - 4), i + 1);
+      const l5Balls = last5.reduce((t, x) => t + x.balls, 0);
+      const l5Runs = last5.reduce((t, x) => t + x.runs, 0);
+      return { over: o.over, bowler: o.bowler, runs: o.runs, score: `${runs}/${wkts}`, total: runs, balls,
+        rr: balls ? runs / (balls / 6) : 0, rr5: l5Balls ? l5Runs / (l5Balls / 6) : 0 };
+    });
+  };
+  const s1 = summary(first.log), s2 = second ? summary(second.log) : [];
+  const target = second ? chaseTarget() : 0;
+  const overs = Math.max(s1.length ? s1[s1.length - 1].over + 1 : 0, s2.length ? s2[s2.length - 1].over + 1 : 0);
   const rows = [];
-  for (let o = 1; o <= Math.max(state.over, 6); o++) {
-    const got = Math.floor(Math.random() * 14 + 2);
-    r1 += got;
-    const bowler = OMAN_BOWLERS[(o - 1) % OMAN_BOWLERS.length];
+  for (let o = 0; o < overs; o += 1) {
+    const a = s1.find((x) => x.over === o), b = s2.find((x) => x.over === o);
+    const need = b && target ? Math.max(0, target - b.total) : null;
+    const left = b ? Math.max(0, maxBalls() - b.balls) : null;
     rows.push(`<tr>
-      <td>${o}</td><td>${bowler}</td><td>${r1}/${Math.floor(o/4)}</td><td>${got}</td>
-      <td>${(r1 / o).toFixed(2)}</td><td>${(r1 / Math.min(o,5) ).toFixed(2)}</td>
-      <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+      <td>${o + 1}</td>
+      <td class="ta-l">${a ? esc(a.bowler) : ""}</td><td>${a ? a.score : ""}</td><td>${a ? a.runs : ""}</td><td>${a ? num(a.rr) : ""}</td><td>${a ? num(a.rr5) : ""}</td>
+      <td class="ta-l">${b ? esc(b.bowler) : ""}</td><td>${b ? b.score : ""}</td><td>${b ? b.runs : ""}</td><td>${b ? num(b.rr) : ""}</td><td>${b ? num(b.rr5) : ""}</td>
+      <td>${need !== null && left ? num(need / (left / 6)) : ""}</td><td>${need !== null ? need : ""}</td><td>${left !== null ? left : ""}</td>
     </tr>`);
   }
   const body = `
+    <div class="sc-section-head">${esc(first.batName)} (1st innings)${second ? ` v ${esc(second.batName)} (2nd innings, target ${target})` : ""}</div>
     <table class="data-table over-comp">
       <thead><tr>
         <th>Over</th><th>1st Inns Bowler</th><th>1st Inns Score</th><th>1st Inns Runs</th>
@@ -3116,58 +3288,92 @@ function overlayOverComp() {
         <th>2nd Inns Runs</th><th>2nd Inns RR</th><th>2nd RR/5</th>
         <th>Rate Req.</th><th>Runs Req.</th><th>Balls Rem.</th>
       </tr></thead>
-      <tbody>${rows.join("")}</tbody>
-    </table>`;
-  openOverlay(popupShell("OVER COMPARISION", body, true));
+      <tbody>${rows.join("") || `<tr><td colspan="14" class="muted">No overs bowled yet.</td></tr>`}</tbody>
+    </table>
+    <p class="wkt-hint">RR/5 is the run rate over the last five overs.</p>`;
+  openOverlay(popupShell("OVER COMPARISON", body, true));
 }
 
 // ---- Scorecard / Match Report ---------------------------------------------
 
-function overlayScorecard() {
-  const bat = [
-    ["SAAD BIN ZAFAR", "NOT OUT", 24, 12, "200.00", 7, 1, 3, 0, 0, 1, "2.18", "8.33"],
-    ["RAVINDERPAL SINGH", "C MOHAMMAD NADEEM B JITEN RAMANANDI", 33, 17, "194.12", 5, 3, 0, 3, 1, 4, "2.54", "23.53"],
-    ["KANWARPAL TATHGUR", "NOT OUT", 5, 2, "250.00", 1, 0, 0, 1, 0, 0, "2.50", "0.00"],
-  ];
-  const batRows = bat.map((b) => `<tr>
-      <td class="ta-l">${b[0]}</td><td class="ta-l muted">${b[1]}</td>
-      <td>${b[2]}</td><td>${b[3]}</td><td>${b[4]}</td><td>${b[5]}</td><td>${b[6]}</td>
-      <td>${b[7]}</td><td>${b[8]}</td><td>${b[9]}</td><td>${b[10]}</td><td>${b[11]}</td><td>${b[12]}</td>
-    </tr>`).join("");
+// Innings for the live scorecard / Over Comparison: the 1st innings (kept in
+// prevInningsLog once the chase starts) and the one in progress. In the 2nd
+// innings the side batting first is the one now bowling.
+function scorecardInnings() {
+  const bat = state.battingTeam, bowl = state.bowlingTeam;
+  const current = {
+    n: state.innings, log: state.log, live: !state.matchOver,
+    batName: teamFullName(bat, state.teamA), bowlName: teamFullName(bowl, state.teamB),
+    batXI: bat ? namesOf(bat.playingXIPlayers) : [...CANADA],
+  };
+  if (state.innings < 2) return [current];
+  return [{
+    n: 1, log: state.prevInningsLog || [], live: false,
+    batName: teamFullName(bowl, state.teamB), bowlName: teamFullName(bat, state.teamA),
+    batXI: bowl ? namesOf(bowl.playingXIPlayers) : [],
+  }, current];
+}
 
-  const bowl = [
-    ["SHAH FAISAL", 2, 21, 0, 2, 0, 0, 0, 2, 1, "10.50"],
-    ["NADEEM KHAN", 1, 11, 0, 0, 0, 0, 1, 0, 0, "11.00"],
-    ["HASSNAIN ALI SHAH", 1, 12, 0, 0, 0, 0, 0, 0, 0, "12.00"],
-    ["JITEN RAMANANDI", 1, 7, 0, 2, 1, 0, 0, 0, 0, "7.00"],
-    ["JAY ODEDRA", "0.4", 11, 0, 0, 0, 0, 1, 0, 0, "16.50"],
-  ];
-  const bowlRows = bowl.map((b) => `<tr>
-      <td class="ta-l">${b[0]}</td><td>${b[1]}</td><td>${b[2]}</td><td>${b[3]}</td><td>${b[4]}</td>
-      <td>${b[5]}</td><td>${b[6]}</td><td>${b[7]}</td><td>${b[8]}</td><td>${b[9]}</td><td>${b[10]}</td>
-    </tr>`).join("");
+// Batting rows for one innings: everyone who batted, in the order they came in,
+// including a batter who never faced (a non-striker, or one run out at 0).
+function scorecardBatting(inn) {
+  const card = battingCard(inn.log);
+  const order = [];
+  const add = (n) => { if (n && !order.includes(n)) order.push(n); };
+  inn.log.forEach((r) => { add(r.striker); add(r.nonstr); });
+  if (inn.live) { add(shortName(state.striker)); add(shortName(state.nonStriker)); }
+  order.forEach((n) => {
+    if (card.some((r) => r.name === n)) return;
+    const w = inn.log.find((b) => isWicket(b) && sameBatsman(b.outBatsman, n));
+    card.push({ name: n, runs: 0, balls: 0, dots: 0, ones: 0, twos: 0, threes: 0, fours: 0, sixes: 0, sr: 0, rss: 0, dbPct: 0,
+      out: w ? { how: w.dismissal || "Out", bowler: w.bowler, fielders: w.fielders || [] } : null });
+  });
+  return card.sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
+}
 
-  const body = `
-    <div class="sc-toolbar">
-      <span class="sc-chip">Match Info</span>
-      <label class="sc-check"><input type="checkbox"/> Show Player Duration</label>
-      <span class="sc-title">🏃 SCORECARD</span>
-      <span class="sc-icons">⤓ ⎙ ⤴ <label class="sc-check"><input type="checkbox" checked/> Trimmed Video</label></span>
-    </div>
-    <div class="sc-section-head">Canada - Batting</div>
+function scorecardInningsHtml(inn) {
+  const bat = scorecardBatting(inn);
+  const batRows = bat.map((r) => `<tr>
+      <td class="ta-l">${esc(r.name)}</td><td class="ta-l muted">${esc(r.out ? howOutText(r.out) : "not out")}</td>
+      <td>${r.runs}</td><td>${r.balls}</td><td>${num(r.sr)}</td><td>${r.ones}</td><td>${r.twos}</td><td>${r.threes}</td>
+      <td>${r.fours}</td><td>${r.sixes}</td><td>${r.dots}</td><td>${num(r.rss)}</td><td>${num(r.dbPct)}</td>
+    </tr>`).join("");
+  const t = totals(inn.log), x = extraBreakdown(inn.log);
+  const extras = x.WD + x.NB + x.B + x.LB + x.P;
+  const overs = `${Math.floor(t.balls / 6)}.${t.balls % 6}`;
+  const rr = t.balls ? t.runs / (t.balls / 6) : 0;
+  const dnb = inn.batXI.filter((n) => !bat.some((r) => sameBatsman(r.name, n)));
+  let run = 0, w = 0;
+  const fow = [];
+  inn.log.forEach((b) => {
+    run += ballTeam(b);
+    if (isWicket(b)) { w += 1; fow.push(`${w} - ${run} (${esc(b.outBatsman || b.striker)}, ${esc(b.num)} ov)`); }
+  });
+  const bowlRows = bowlingCard(inn.log).map((r) => `<tr>
+      <td class="ta-l">${esc(r.name)}</td><td>${r.overs}</td><td>${r.runs}</td><td>${r.maidens}</td><td>${r.dots}</td>
+      <td>${r.wkts}</td><td>${r.wides}</td><td>${r.noballs}</td><td>${r.fours}</td><td>${r.sixes}</td><td>${num(r.econ)}</td>
+    </tr>`).join("");
+  return `
+    <div class="sc-section-head">${esc(inn.batName)} — Batting (${inn.n === 1 ? "1st" : "2nd"} innings)</div>
     <table class="data-table sc-table">
       <thead><tr><th class="ta-l">Player Name</th><th class="ta-l">How Out</th><th>Runs</th><th>Balls</th><th>S/R</th><th>1's</th><th>2's</th><th>3's</th><th>B 4's</th><th>B 6's</th><th>DB</th><th>RSS</th><th>DB %</th></tr></thead>
-      <tbody>${batRows}</tbody>
+      <tbody>${batRows || `<tr><td colspan="13" class="muted">No balls faced yet.</td></tr>`}</tbody>
     </table>
-    <div class="sc-extras">Extras (B: 0, LB: 0, NB: 0, WD: 0, P: 10) <strong>10</strong> &nbsp;&nbsp; <strong>${state.runs} / ${state.wkts} ( ${state.over}.${state.ball} ) RR: ${(state.runs/(state.over+state.ball/6||1)).toFixed(2)}</strong></div>
-    <div class="sc-dnb"><strong>DID NOT BAT:</strong> NICHOLAS KIRTON *+, NAVNEET DHALIWAL, MANJOT BUTTAR, KALEEM SANA, HARSH THAKER, DILPREET BAJWA, DILLON HEYLIGER, ANSH PATEL, AJAYVEER HUNDAL, YUVRAJ SAMRA, SHIVAM SHARMA CAN, SHREYAS MOVVA</div>
+    <div class="sc-extras">Extras (B: ${x.B}, LB: ${x.LB}, NB: ${x.NB}, WD: ${x.WD}, P: ${x.P}) <strong>${extras}</strong> &nbsp;&nbsp; <strong>${t.runs} / ${t.wkts} ( ${overs} ) RR: ${num(rr)}</strong></div>
+    ${dnb.length ? `<div class="sc-dnb"><strong>DID NOT BAT:</strong> ${dnb.map(esc).join(", ")}</div>` : ""}
     <div class="sc-section-head">Fall of Wickets</div>
-    <div class="sc-fow">1 - 61 (RAVINDERPAL SINGH 4.6 ov)</div>
-    <div class="sc-section-head">Oman - Bowling</div>
+    <div class="sc-fow">${fow.join(", ") || "—"}</div>
+    <div class="sc-section-head">${esc(inn.bowlName)} — Bowling</div>
     <table class="data-table sc-table">
       <thead><tr><th class="ta-l">Player Name</th><th>Over</th><th>Runs</th><th>Mdn</th><th>DB</th><th>Wkts</th><th>Wd</th><th>Nb</th><th>B 4's</th><th>B 6's</th><th>Econ</th></tr></thead>
-      <tbody>${bowlRows}</tbody>
+      <tbody>${bowlRows || `<tr><td colspan="11" class="muted">No balls bowled yet.</td></tr>`}</tbody>
     </table>`;
+}
+
+// Live scorecard of this match from the ball log (scoring.js, the same maths
+// as the Reports scorecard): the innings in progress first, then the 1st.
+function overlayScorecard() {
+  const body = scorecardInnings().slice().reverse().map(scorecardInningsHtml).join("");
   openOverlay(popupShell("MATCH SCORECARD", body, true));
 }
 
@@ -3587,8 +3793,38 @@ function matchResultTeams() {
   const playersB = wt ? namesOf(wt.playingXIPlayers) : [...OMAN_BOWLERS];
   return {
     codes: [codeA, codeB].filter(Boolean),
+    // Full names for display; the short code when the match has none.
+    names: [teamFullName(bt, codeA), teamFullName(wt, codeB)].filter(Boolean),
     players: [...playersA, ...playersB],
   };
+}
+
+function teamFullName(side, code) {
+  return String((side && side.name) || code || "").toUpperCase();
+}
+
+// The result as the scorecard states it, from the finished chase: the side
+// batting second wins "by N wickets" (with balls to spare) once it reaches the
+// target, the side batting first wins "by N runs" short of it, level is a tie.
+// A Revised Target replaces the 1st-innings total + 1, so a rain-reduced
+// match is decided on it. Null until both innings are complete.
+function autoMatchResult() {
+  if (!state.matchOver || state.innings < 2) return null;
+  const target = chaseTarget();
+  if (!target) return null;
+  const chasing = teamFullName(state.battingTeam, state.teamA);
+  const defending = teamFullName(state.bowlingTeam, state.teamB);
+  const revised = !!state.revisedTargets?.length;
+  const method = revised ? " (REVISED TARGET)" : "";
+  if (state.runs >= target) {
+    const wkts = 10 - state.wkts;
+    const left = Math.max(0, maxBalls() - ballsBowled());
+    const balls = left ? ` WITH ${left} BALL${left === 1 ? "" : "S"} REMAINING` : "";
+    return { resultType: "Win", team: chasing, comments: `${chasing} WON BY ${wkts} WICKET${wkts === 1 ? "" : "S"}${balls}${method}` };
+  }
+  if (state.runs === target - 1) return { resultType: "Tie", team: "", comments: `MATCH TIED${method}` };
+  const margin = target - 1 - state.runs;
+  return { resultType: "Win", team: defending, comments: `${defending} WON BY ${margin} RUN${margin === 1 ? "" : "S"}${method}` };
 }
 
 // Look up a saved per-team point value (points is an array of {team, value}).
@@ -3599,17 +3835,20 @@ function savedPoint(r, code) {
 // The Match Results entry form. `r` (the saved result, if any) pre-fills every
 // field so an edit starts from the stored values loaded from the DB.
 function matchResultsForm(r = null) {
-  const v = r || {};
-  const { codes, players } = matchResultTeams();
+  // A new result starts from the computed one; every field stays editable.
+  const v = r || autoMatchResult() || {};
+  const { codes, names, players } = matchResultTeams();
+  // A result saved before full names were used holds the short code: keep it selectable.
+  const teamOpts = v.team && !names.includes(v.team) ? [...names, v.team] : names;
   const resultOpts = ["Select","Win","Loss","Tie","No Result","Abandoned"]
     .map((o)=>`<option${v.resultType === o ? " selected" : ""}>${o}</option>`).join("");
   const pointsRows = codes.map((code, i) =>
-    `<div class="points-row"><input class="f-input" value="${esc(code)}" disabled/><input class="f-input" id="mr-pts-${i}" data-team="${esc(code)}" placeholder="Point" value="${esc(savedPoint(v, code))}"/></div>`).join("");
+    `<div class="points-row"><input class="f-input" value="${esc(names[i] || code)}" disabled/><input class="f-input" id="mr-pts-${i}" data-team="${esc(code)}" placeholder="Point" value="${esc(savedPoint(v, code))}"/></div>`).join("");
   return `
     <div class="me-results">
       <div class="me-results-left">
         <label class="f-row"><span class="f-label">Result Type <span class="req">*</span></span><select class="f-select" id="mr-result">${resultOpts}</select></label>
-        ${selectEl("Team", codes, "Select", "mr-team", v.team)}
+        ${selectEl("Team", teamOpts, "Select", "mr-team", v.team)}
         <label class="f-row"><span class="f-label">Comments <span class="req">*</span></span><input class="f-input" id="mr-comments" placeholder="Comments" value="${esc(v.comments || "")}"/></label>
         ${selectEl("Man Of The Match", players, "Select", "mr-motm", v.manOfMatch)}
         ${selectEl("Man Of The Series", players, "Select", "mr-mots", v.manOfSeries)}
@@ -3631,8 +3870,9 @@ function matchResultsForm(r = null) {
 function matchResultsView(r) {
   const row = (label, value) =>
     `<label class="f-row"><span class="f-label">${label}</span><span class="f-input f-static">${esc(value || "—")}</span></label>`;
+  const { codes, names } = matchResultTeams();
   const pointsRows = (r.points || []).map((p) =>
-    `<div class="points-row"><input class="f-input" value="${esc(p.team)}" disabled/><input class="f-input f-static" value="${esc(p.value || "—")}" disabled/></div>`).join("");
+    `<div class="points-row"><input class="f-input" value="${esc(names[codes.indexOf(p.team)] || p.team)}" disabled/><input class="f-input f-static" value="${esc(p.value || "—")}" disabled/></div>`).join("");
   return `
     <div class="me-results">
       <div class="me-results-left">
@@ -3829,6 +4069,7 @@ function overlayEditBall(index, log = state.log) {
     <div class="btn-row-modal">
       <button class="m-btn m-green" id="eb-save">Save</button>
       <button class="m-btn m-yellow" id="eb-screen">Edit On-Screen Inputs</button>
+      <button class="m-btn m-blue" id="eb-clip">Replace Video Clip</button>
       <button class="m-btn m-red" id="eb-delete">Delete</button>
     </div>`;
   openOverlay(popupShell(`EDIT BALL ${r.num}`, body));
@@ -3859,12 +4100,183 @@ function overlayEditBall(index, log = state.log) {
     render();
     enterBallInputEdit(log, index);
   });
+  document.getElementById("eb-clip")?.addEventListener("click", () => replaceBallClip(r, live ? state.innings : 1));
   document.getElementById("eb-delete")?.addEventListener("click", () => {
-    if (live) state.runs = Math.max(0, state.runs - ((Number(r.runs) || 0) + extNum(r.ext)));
-    log.splice(index, 1);
-    closeOverlay();
-    render();
+    if (removeBall(log, index)) closeOverlay();
   });
+}
+
+// ---- Insert / remove a ball in the Ball by Ball list -----------------------
+// A missed delivery is inserted, a wrongly entered one removed, and the live
+// totals follow: team score, legal balls in the over, the current batters' and
+// bowler's figures and the This Over strip. Each row stores its own batters
+// and bowler, so the strike is not replayed. Wicket balls are not handled here
+// — a wicket brought in a new batter, which Undo (last ball) reverses properly.
+
+const overOf = (r) => parseInt(String(r.num), 10) || 0;
+const rowExt = (r) => String(r.ext ?? "").replace(/OT\d*/gi, "");
+const rowLegal = (r) => !/^(WD|NB)/i.test(rowExt(r));
+
+// The clip label a ball was filmed under: its own stamp, or none for a ball
+// inserted by hand. Shared by the coding screen player and Edit Ball.
+function clipKeyOf(r) {
+  return r.noClip ? "" : String(r.clipKey || r.num || "");
+}
+
+// Renumber one over after an insert/remove: legal balls run 1..n and an
+// illegal ball carries the number of the legal ball still to come ("4.3+").
+// Each ball is pinned to its clip label first, so its video stays with it.
+function renumberOver(log, over) {
+  let legal = 0;
+  log.forEach((r) => {
+    if (overOf(r) !== over) return;
+    if (!r.clipKey && !r.noClip) r.clipKey = String(r.num);
+    const isLegal = rowLegal(r);
+    r.num = `${over}.${legal + 1}${isLegal ? "" : "+"}`;
+    if (isLegal) legal += 1;
+  });
+}
+
+// Add (sign 1) or take away (sign -1) one ball's effect on the live counters.
+function applyBallToTotals(r, sign) {
+  const e = rowExt(r);
+  const legal = rowLegal(r);
+  const bye = /^L?B\d*$/i.test(e);
+  const wide = /^WD/i.test(e);
+  const bat = bye ? 0 : Math.max(0, Number(r.runs) || 0);
+  const total = ballTotal(r);
+  state.runs = Math.max(0, state.runs + sign * total);
+
+  const end = r.striker === shortName(state.striker) ? "striker"
+    : r.striker === shortName(state.nonStriker) ? "nonStriker" : null;
+  if (end && !wide) {
+    const b = state.bat[end];
+    b.runs = Math.max(0, b.runs + sign * bat);
+    b.balls = Math.max(0, b.balls + sign);
+    if (bat === 4 && /4/.test(String(r.tally))) b.fours = Math.max(0, b.fours + sign);
+    if (bat === 6 && /6/.test(String(r.tally))) b.sixes = Math.max(0, b.sixes + sign);
+  }
+  if (r.bowler === shortName(state.bowler)) {
+    state.bowl.runs = Math.max(0, state.bowl.runs + sign * ballConceded(r));
+    if (legal) state.bowl.balls = Math.max(0, state.bowl.balls + sign);
+  }
+  if (legal && overOf(r) === state.over) state.ball = Math.max(0, state.ball + sign);
+}
+
+function rebuildThisOver() {
+  const rows = state.log.filter((r) => overOf(r) === state.over);
+  state.thisOver = rows.map(ballTag);
+  state.overRunsThisOver = rows.reduce((t, r) => t + ballTotal(r), 0);
+}
+
+// Remove the ball at `index`. Returns true when it was removed.
+function removeBall(log, index) {
+  const r = log[index];
+  if (!r) return false;
+  const live = log === state.log;
+  if (r.wicket) {
+    const last = live && index === log.length - 1;
+    toast(last ? "This is a wicket ball — use Undo (↻) to remove it, so the batters are restored"
+      : "A wicket ball can't be removed from here — edit it instead");
+    return false;
+  }
+  if (!window.confirm(`Remove ball ${r.num} (${ballTag(r)})? The score will be recalculated.`)) return false;
+  pushHistory();
+  log.splice(index, 1);
+  if (live) applyBallToTotals(r, -1);
+  renumberOver(log, overOf(r));
+  if (live) rebuildThisOver();
+  hideBallVideo();
+  scheduleSave();
+  render();
+  toast(`Ball ${r.num} removed`);
+  return true;
+}
+
+// Form for a missed delivery, inserted before/after the ball at `index`. It
+// takes that ball's bowler and batters; Edit Ball can change them afterwards.
+function overlayInsertBall(index, after) {
+  const ref = state.log[index];
+  if (!ref) return;
+  const over = overOf(ref);
+  const runOpts = [0, 1, 2, 3, 4, 5, 6, 7].map((n) => `<option>${n}</option>`).join("");
+  const extOpts = [["", "None"], ["WD", "Wide"], ["NB", "No Ball"], ["LB", "Leg Bye"], ["B", "Bye"]]
+    .map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
+  const inp = (id, label, v) =>
+    `<label class="f-row"><span class="f-label">${label}</span><input class="f-input" id="${id}" value="${escAttr(v)}" /></label>`;
+  const body = `
+    <p class="wkt-hint">A missed delivery in over ${over + 1}, ${after ? "after" : "before"} ball ${esc(ref.num)}. Wickets are entered through the normal flow.</p>
+    <label class="f-row"><span class="f-label">Extra</span><select class="f-select" id="ib-ext">${extOpts}</select></label>
+    <label class="f-row"><span class="f-label">Runs</span><select class="f-select" id="ib-runs">${runOpts}</select></label>
+    <label class="f-row"><span class="f-label">Boundary (4 / 6)</span><input type="checkbox" id="ib-boundary" class="f-check" /></label>
+    ${inp("ib-bowler", "Bowler", ref.bowler)}
+    ${inp("ib-striker", "Striker", ref.striker)}
+    ${inp("ib-nonstr", "Non-Striker", ref.nonstr)}
+    <div class="btn-row-modal">
+      <button class="m-btn m-green" id="ib-save">Insert Ball</button>
+      <button class="m-btn m-red" data-close>Cancel</button>
+    </div>`;
+  openOverlay(popupShell("INSERT BALL", body));
+  document.getElementById("ib-save")?.addEventListener("click", () => {
+    const extType = fieldVal("ib-ext");
+    const ran = Number(fieldVal("ib-runs")) || 0;
+    const boundary = !!document.getElementById("ib-boundary")?.checked && (ran === 4 || ran === 6);
+    const d = deliveryScore(extType, ran, boundary);
+    const legalInOver = state.log.filter((r) => overOf(r) === over && rowLegal(r)).length;
+    if (d.legal && legalInOver >= 6) { toast(`Over ${over + 1} already has 6 legal balls — remove one first, or insert a wide/no-ball`); return; }
+    const bowler = fieldVal("ib-bowler").toUpperCase(), striker = fieldVal("ib-striker").toUpperCase();
+    if (!bowler || !striker) { toast("Bowler and striker are required"); return; }
+    const r = row(`${over}.0`, bowler, striker, fieldVal("ib-nonstr").toUpperCase(), "", "", d.runs, extCell(d.extLabel, d.ext));
+    Object.assign(r, { tally: ballTally(d), noClip: true, wagon: null, pitch: [], mirrored: ref.mirrored,
+      tags: {}, overthrow: 0, rbw: 0, inserted: true });
+    pushHistory();
+    state.log.splice(after ? index + 1 : index, 0, r);
+    renumberOver(state.log, over);
+    applyBallToTotals(r, 1);
+    rebuildThisOver();
+    closeOverlay();
+    scheduleSave();
+    render();
+    toast(`Ball ${r.num} inserted`);
+  });
+}
+
+// Right-click on a ball in the Ball by Ball list.
+function openBallRowMenu(index, x, y) {
+  closeContextMenu();
+  const menu = document.createElement("div");
+  menu.id = "context-menu";
+  menu.className = "context-menu";
+  [["Insert Ball Before", () => overlayInsertBall(index, false)],
+   ["Insert Ball After", () => overlayInsertBall(index, true)],
+   ["Remove Ball", () => removeBall(state.log, index)],
+   ["Edit Ball", () => overlayEditBall(index)]].forEach(([label, act]) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "ctx-item"; b.textContent = label;
+    b.addEventListener("click", () => { closeContextMenu(); act(); });
+    menu.appendChild(b);
+  });
+  positionMenu(menu, x, y);
+  setTimeout(() => document.addEventListener("mousedown", onDocDownForMenu, true), 0);
+}
+
+// Swap the saved clip of one ball for another video file. The previous clip
+// is kept in the match folder's "replaced" subfolder (see main.js).
+async function replaceBallClip(r, innings) {
+  if (r.noClip) { toast("This ball was inserted by hand and has no video slot"); return; }
+  const m = /^(\d+)\.(\d+)/.exec(clipKeyOf(r));
+  if (!m || !window.cricketApp?.replaceBallClip) { toast("Video clips can only be replaced in the desktop app"); return; }
+  if (!state.recordingFolder) { toast("This match has no recordings folder"); return; }
+  const res = await window.cricketApp.replaceBallClip(state.recordingFolder, innings, Number(m[1]), Number(m[2]));
+  if (res?.canceled) return;
+  if (!res?.ok) {
+    const why = { "no-root": "Set a Video Recordings Folder in Configuration → Video first.",
+      "not-a-video": "That file is not a video.", "same-file": "That is already this ball's clip." }[res?.reason];
+    toast(why || `Could not replace the clip: ${res?.error || "unknown error"}`);
+    return;
+  }
+  toast(res.replaced ? `Clip for ball ${r.num} replaced (old clip kept in "replaced")` : `Clip added for ball ${r.num}`);
+  if (innings === state.innings) showBallVideo(r);
 }
 
 // Edit Mode: pick an innings + over + ball, then open that ball's saved inputs
@@ -3939,6 +4351,13 @@ function wireBallLogEditing() {
     body.querySelectorAll("tr.selected").forEach((x) => x.classList.remove("selected"));
     tr.classList.add("selected");
     showBallInputs(Number(tr.getAttribute("data-index")));
+  });
+  // right click: insert / remove / edit (live innings only)
+  body.addEventListener("contextmenu", (e) => {
+    const tr = e.target.closest("tr[data-index]");
+    if (!tr || editingBall || state.matchOver) return;
+    e.preventDefault();
+    openBallRowMenu(Number(tr.getAttribute("data-index")), e.clientX, e.clientY);
   });
   // double click: edit that ball
   body.addEventListener("dblclick", (e) => {
@@ -4146,10 +4565,13 @@ function wireLoadSavedVideo() {
     const res = await window.cricketApp.pickVideo();
     if (!res || res.canceled) return;
     if (!res.ok) { toast(`Could not load video: ${res.error || "unknown error"}`); return; }
-    if (ballClipUrl) URL.revokeObjectURL(ballClipUrl);
-    ballClipUrl = URL.createObjectURL(new Blob([res.bytes], { type: res.mime || "video/webm" }));
+    if (ballClipUrl) { URL.revokeObjectURL(ballClipUrl); ballClipUrl = null; }
+    if (loadedVideoUrl) URL.revokeObjectURL(loadedVideoUrl);
+    loadedVideoUrl = URL.createObjectURL(new Blob([res.bytes], { type: res.mime || "video/webm" }));
+    loadedVideoTime = 0;
+    setReviewingClip(false);
     videoEl.srcObject = null; // detach the live camera stream
-    videoEl.src = ballClipUrl;
+    videoEl.src = loadedVideoUrl;
     videoEl.controls = true;
     videoEl.play?.().catch(() => {});
     if (closeBtn) closeBtn.hidden = false; // ✕ returns to the live camera
@@ -4162,6 +4584,8 @@ function wireLoadSavedVideo() {
   // ✕ removes the loaded video and switches back to the realtime camera.
   closeBtn?.addEventListener("click", () => {
     if (ballClipUrl) { URL.revokeObjectURL(ballClipUrl); ballClipUrl = null; }
+    if (loadedVideoUrl) { URL.revokeObjectURL(loadedVideoUrl); loadedVideoUrl = null; }
+    setReviewingClip(false);
     loadedVideoPath = null;
     videoEl.removeAttribute("src");
     videoEl.controls = false;
@@ -4282,7 +4706,9 @@ function pickRecorderMime() {
 async function getCaptureStream() {
   let cfg = {};
   try { cfg = (await window.cricketApp?.getConfig?.()) || {}; } catch { /* ignore */ }
-  const base = { width: { ideal: 1280 }, height: { ideal: 720 } };
+  // Same size the Configuration → Video tab previews with, so both match.
+  const [w, h] = String(cfg.videoResolution || "1280x720").split("x").map(Number);
+  const base = { width: { ideal: w || 1280 }, height: { ideal: h || 720 } };
   const withDevice = cfg.cameraDeviceId ? { ...base, deviceId: { exact: cfg.cameraDeviceId } } : { ...base, facingMode: "user" };
   const fallback = { ...base, facingMode: "user" };
   async function tryStream(v, a) { return navigator.mediaDevices.getUserMedia({ video: v, audio: a }); }
@@ -4372,6 +4798,9 @@ function wireCapture() {
   async function start() {
     if (state.matchOver) return;   // no new captures once the match is complete
     if (starting || (recorder && recorder.state === "recording")) return;
+    // A replayed ball clip must not be mistaken for the source: its playback
+    // time would become the match video's cut point.
+    if (reviewingClip) await returnToLive();
     // A video loaded with LS is the capture source in its own right.
     if (loadedVideoPath && window.cricketApp?.cutVideo) { startClipCapture(); return; }
     starting = true;
@@ -4511,6 +4940,21 @@ function groupMaster(rows) {
   return out;
 }
 
+// Umpire 1 / Umpire 2 show the officials registered for this match (Official
+// Master). The markup carries the reference demo's names for the standalone page.
+async function loadUmpireButtons(match) {
+  const btns = document.querySelectorAll('[data-overlay="umpire"]');
+  let officials = [];
+  try { officials = (await window.cricketApp?.db?.officials?.()) || []; } catch { /* keep blanks */ }
+  [match.umpire1Id, match.umpire2Id].forEach((id, i) => {
+    const btn = btns[i];
+    if (!btn) return;
+    const name = (officials.find((o) => o.id === id) || {}).name || "";
+    btn.setAttribute("data-arg", name ? name.toUpperCase() : "NOT ASSIGNED");
+    btn.title = name ? name.toUpperCase() : "No umpire registered for this match";
+  });
+}
+
 async function loadMasters() {
   if (!window.cricketApp?.db?.masters) return;
   try {
@@ -4570,10 +5014,7 @@ function applyMatch(match) {
   state.venue = match.venueName || "";
 
   // batting order, bowlers and fielders come from the playing XIs
-  CANADA = namesOf(A.playingXIPlayers);
-  const bowlerPool = (B.playingXIPlayers || []).filter((p) => p.bowlingType);
-  OMAN_BOWLERS = namesOf(bowlerPool.length ? bowlerPool : B.playingXIPlayers);
-  FIELDERS = namesOf(B.playingXIPlayers);
+  syncSquadPools();
 
   if (match.state) {
     // resume an in-progress innings
@@ -4595,6 +5036,14 @@ function applyMatch(match) {
     // The squads above were built for the 1st innings; re-point them at the
     // side the saved state says is batting (a no-op on a 1st-innings resume).
     syncSquadPools();
+    // The saved bowler label carries the spec from when it was chosen; rebuild
+    // it from the player master so a corrected bowling type shows (and drives
+    // the Fast/Spin tab).
+    const bowlerNow = state.bowlPlayers.find((p) => p.name.toUpperCase() === bowlerPlainName(state.bowler));
+    if (bowlerNow) state.bowler = bowlerLabel(bowlerNow);
+    // Matches saved before the registered overs were read carry the old default
+    // of 20. The registration is the authority unless Revised Overs changed it.
+    if (!(state.revisedOvers || []).length && Number(match.overs) > 0) state.overs = Number(match.overs);
     return;
   }
 
@@ -4612,6 +5061,7 @@ function applyMatch(match) {
     || bxi.find((p) => p.bowlingType) || bxi[0];
   state.bowler = bowlerLabel(firstBowler) || "BOWLER";
   state.runs = 0; state.wkts = 0; state.over = 0; state.ball = 0;
+  state.overs = Number(match.overs) > 0 ? Number(match.overs) : 20; // registered innings length
   state.pace = "Fast"; state.style = "Aggressive";
   state.bat = {
     striker: { runs: 0, balls: 0, fours: 0, sixes: 0 },
@@ -4752,6 +5202,7 @@ async function boot() {
   if (match) {
     state.groundEnds = await loadGroundEnds(match); // applyMatch needs the ends
     applyMatch(match);
+    await loadUmpireButtons(match);
   }
 
   renderBowlGrid();
@@ -4772,6 +5223,7 @@ async function boot() {
   wireVideoToolbar();
   wireRunKeys();
   wireLoadSavedVideo();
+  document.querySelectorAll("[data-live]").forEach((b) => b.addEventListener("click", () => returnToLive()));
   loadCodingPrefs();
   window.addEventListener("focus", loadCodingPrefs);
   updateCaptureEnabled(); // Start Capture stays disabled until a ball is started

@@ -31,8 +31,8 @@ main.js  ipcMain handlers ──► src/db.js (better-sqlite3, WAL, sole storage
 | --- | --- | --- | --- |
 | `src/home.html` | stage.js | legacy.css | Main menu tiles: Configuration, Masters, Match Registration (→ `match-details`), Reports |
 | `src/config.html` | stage.js, config.js | styles.css | Tabs: Database, Shortcut, Application, Video, Coding Preferences |
-| `src/prototype.html` | stage.js, recordings.js, prototype.js | legacy.css | Every other non-coding screen, routed by `?screen=<key>` |
-| `src/index.html` | stage.js, recordings.js, renderer.js | styles.css | Coding (scoring) screen, `?match=<id>` (optional `?open=<overlay>`) |
+| `src/prototype.html` | stage.js, recordings.js, scoring.js, prototype.js | legacy.css | Every other non-coding screen, routed by `?screen=<key>` |
+| `src/index.html` | stage.js, recordings.js, scoring.js, renderer.js | styles.css | Coding (scoring) screen, `?match=<id>` (optional `?open=<overlay>`) |
 
 All pages also load `fonts.css` and `stage.css` (last). `stage.js` scales a fixed
 1920×1080 design canvas to the window (`window.stageScale()`,
@@ -56,9 +56,9 @@ Unknown or missing keys fall back to `masters-menu`.
 | `bowler-spec`, `official-master`, `ground-master`, `coach-master` | `buildCrudMaster`/`initCrudMaster` + `*_CFG` | Generic table CRUD |
 | `team-master`, `player-master` | dedicated | Player drag-reorder (`sort_order`); player name must be unique |
 | `competition-master` | dedicated | Participating teams, umpire/referee allocation, link to Fixtures (`?comp=`) |
-| `fixtures` | `buildFixtures`/`initFixtures` | Saves a match with status `TEAM SELECTION`; scorer allocation |
+| `fixtures` | `buildFixtures`/`initFixtures` | Saves a match with status `TEAM SELECTION`; Scorer field on the form + allocation from the list |
 | `match-details` | `buildMatchDetails`/`initMatchDetails` | Match list, search, Toss button, delete |
-| `match-registration` | `buildMatchRegistration`/`initMatchRegistration` | Full match form, squads/XI/captain/WK, `?edit=<id>` |
+| `match-registration` | `buildMatchRegistration`/`initMatchRegistration` | Full match form, squads/XI/captain/WK, Scorer, `?edit=<id>`. Minimum 7 in the XI; anything but 11 asks for confirmation (`playingXIWarning`, also at the Toss) |
 | `reports` | `buildReports`/`initReports` | Reports engine (below) |
 | `player-performance` | `buildPlayerPerf`/`initPlayerPerf` | Cross-match batting report for one player |
 
@@ -84,12 +84,22 @@ values that are no longer offered visible as `option.opt-extra`.
 ## Coding screen (src/renderer.js)
 
 **Boot:** `loadMasters()` (Ball Type / Shot Type / Fielding Factor masters) →
-`loadMatchContext()` (`?match=`) → `applyMatch()` → `wire*()` functions. Config is
-read for `endBallMode` and shortcuts.
+`loadMatchContext()` (`?match=`) → `loadGroundEnds()` → `applyMatch()` →
+`loadUmpireButtons()` (Umpire 1/2 names from the Official master) → `wire*()`
+functions. Config is read for `endBallMode` and shortcuts.
+
+**Master data:** the screen reloads on every open (one window), and players are
+joined fresh from the `players` table (`getMatchExpanded`), so master edits reach
+both new and resumed matches. Batting styles are also re-read on window focus
+(`refreshBattingStyles`). The innings length comes from the registered overs
+(`match.overs`). `syncSquadPools()` builds the batting order, the bowler list (every
+XI player, those with a bowling type first) and the fielders.
 
 **Resume:** `applyMatch()` does `Object.assign(state, match.state)`, back-fills
 `overStarted` from the log, resets `ballStarted`/`pending`/`staged`, then
-`syncSquadPools()`. Without saved state, the toss and openers decide who bats.
+`syncSquadPools()`. It rebuilds the bowler's label from the master and, unless
+Revised Overs were saved, takes the overs from the registration (older saves carry
+the old default of 20). Without saved state, the toss and openers decide who bats.
 The hardcoded demo constants at the top (`CANADA`, `OMAN_BOWLERS`, `FIELDERS`, …)
 are only placeholders until the DB data replaces them.
 
@@ -130,18 +140,44 @@ opens Match Results. Undo: `pushHistory()` keeps 60 entries in memory and 10 are
   8 `WAGON_REGIONS`.
   - Hovering for 2 s opens the placements menu.
   - Right-click opens Fielding Events → fielder → net runs saved (−4..+4).
+- Keypad: the extra type and the runs are staged separately, in either order
+  (`stageExtra`/`stageRun`), and `deliveryScore()` turns them into the Laws scoring
+  (W then 2 = three wides; NB then 4 = 1 extra + 4 to the batter, a ball faced; LB then
+  1 = a leg-bye that rotates strike). The **Pen** key opens `overlayPenalty`: runs
+  (default 5) to the batting side are staged on the ball as `Pn`; a fielding-side award
+  is only recorded in `state.penalties` (not added to the other innings).
 - Events grid: Overthrow (0–6) becomes the `OTn` ext suffix. RBW (−3..+3) is an
-  external rating that adds no runs and is not a wicket. Tags: Play and Miss, Edge,
-  Free Hit, Key Moment, Bowling Variations.
+  external rating that adds no runs and is not a wicket. Both buttons light up with
+  their staged value (`syncEventMarks`). Tags: Play and Miss, Edge, Free Hit, Key
+  Moment, Bowling Variations.
+- The Fast/Spin bowl tab follows the bowler (`syncPaceToBowler`, from the label's spec
+  suffix built by `bowlerLabel`).
 - Number keys are handled by `wireRunKeys` (4/6 ask boundary or ran). Configurable
   shortcuts go through `SHORTCUT_TARGETS`/`wireShortcuts`.
 - Edit Mode and double-clicking a log row both use `overlayEditBall`, which can
-  also edit `prevInningsLog`.
+  also edit `prevInningsLog`, and replace the ball's clip (`replaceBallClip` →
+  `recordings:replaceClip`; the old file moves to the match folder's `replaced/`).
+- Right-click a log row (`openBallRowMenu`): Insert Ball Before/After
+  (`overlayInsertBall`), Remove Ball (`removeBall`), Edit Ball. The live counters
+  follow (`applyBallToTotals`, `rebuildThisOver`) and the over is renumbered
+  (`renumberOver`). Wicket balls are refused (Undo reverses the last one).
+- Video: clicking a logged ball plays its clip; the **LIVE** buttons (`returnToLive`)
+  go back to the camera, or to the LS-loaded match video at its saved position
+  (`loadedVideoUrl`/`loadedVideoTime`). Start Capture returns to live first, so a
+  replayed clip is never used as the cut source. Capture uses the Configuration →
+  Video resolution (`getCaptureStream`); that tab shows the size the camera
+  actually sends (`showActualResolution`).
+- Match Results: a new result is pre-filled by `autoMatchResult()` (won by N
+  wickets / N runs, tie, revised target), with full team names; all fields stay editable.
 
-**Handedness:** `state.fieldMirrored` (true for right-handers) chooses
-`field-map-flipped.png` + `pitch-map.png`, else `field-map.png` + `pitch-map-flipped.png`.
-Each ball stores `mirrored`. Reports normalise with `wagonCanonX = 649 - x` when
-mirrored, and legacy balls without the flag count as mirrored.
+**Handedness:** both maps put the batter at the top, so a right-hander's off side is on
+the left. Right-handers get `field-map.png` + `pitch-map-flipped.png`; left-handers get
+`field-map-flipped.png` + `pitch-map.png`, with `state.fieldMirrored` true. (Before
+2026-12 this was the other way round, which mirrored every batter.)
+Each ball stores `mirrored`, meaning "the flipped field artwork was on screen", not
+the batter's hand. Reports normalise with `wagonCanonX = 649 - x` when mirrored, so
+balls coded before and after the fix both read back correctly. Legacy balls without the
+flag count as mirrored.
 
 **Overlays:** `openOverlay`/`closeOverlay` (optionally locked) use the `OVERLAYS`
 map (appeals, fielding, remarks, penalty, wickets, matchevents, scorecard,
@@ -156,6 +192,14 @@ webm and saves it through `saveRecording` into
 `<recordingsPath>/<tournament>/<match>/<prefix>-INN<n>-OVER<o>-BALL<b>.webm`.
 The LS button loads a file (`pickVideo`) and `cutVideo` cuts per-ball mp4s with ffmpeg.
 Screenshots go to `…/screenshots/SHOT-*.png`. Folder names come from
+**Live scorecard / Bowling Compute / Over Comparison** (coding screen) are built from
+`state.log` and `state.prevInningsLog` (`scorecardInnings`, `scorecardInningsHtml`,
+`overlayBowlCompute`, `overlayOverComp`) with the same `src/scoring.js` functions the
+Reports screen uses (`battingCard`, `bowlingCard`, `overAgg`, `totals`,
+`extraBreakdown`), so the two screens cannot disagree. Bowlers are charged bat runs
+plus wides and no-balls, not byes, leg-byes or penalty runs. A maiden is a six-ball
+over by one bowler that conceded nothing.
+
 `src/recordings.js` (`recordingFolderName`, `tournamentFolderName`,
 `recordingFolderPath`). They must stay identical for coding and Reports, or
 playback silently misses.
@@ -172,13 +216,15 @@ in prototype.js's Reports engine.
 
 Rows are built by `row()`: `{num, bowler, striker, nonstr, bowl, shot, runs, ext, marked, …}`
 plus tags such as `pitch`, `height`, `wagon`, `placement`, `mirrored`, `dismissal`,
-`outBatsman` and fielding data.
+`outBatsman` and fielding data. `clipKey` is the stamp the ball's clip was saved under
+(kept when insert/remove renumbers the over); `noClip` marks a ball inserted by hand.
 - `ext`:
   - `""` or `0` is a legal ball.
-  - `WDn` is a wide, `NBn` a no-ball, `Bn`/`LBn` byes/leg-byes.
-  - `Pn` is a penalty (defaults to 5).
+  - `WDn` is n wides in total (1 + runs run), `NBn` a no-ball (its bat runs are in
+    `runs`), `Bn`/`LBn` byes/leg-byes.
+  - `Pn` is a penalty (a bare `P` decodes as 5, so new rows always write the number).
   - An optional `OTn` overthrow suffix never scores.
-  - Decoders: `extNum()` in renderer.js and `parseExt()` in prototype.js.
+  - Decoders: `extNum()` in renderer.js and `parseExt()` in src/scoring.js.
 - Wickets: `dismissal`, `outBatsman`, `fielders` (catcher / keeper / up to two run-out
   fielders). `DISMISSAL_RULES` (renderer.js) decides which fields the Wickets popup asks
   for and whether the bowler is credited; `howOutText` (prototype.js) prints the
@@ -239,7 +285,7 @@ Everything is derived from the ball log. There are no report tables.
 - Charts are inline SVG: `barChart`, `lineChart`, `pieChart`, `wagonFieldSvg`.
 - Tabs: `REPORT_TABS` + `REPORT_RENDERERS` (~36 renderers). `MR_SECTIONS`/`renderMatchReport`
   build the combined Match Report.
-- Ball video: clicking a ball → `playBallVideo(num, innings)` → `recordings:clip` lookup,
+- Ball video: clicking a ball → `playBallVideo(num, innings, clipKey)` → `recordings:clip` lookup,
   with the `startClip` WebM-duration fix.
 - PDF: `exportReportPdf(contentId, title, file)` → `report:export-pdf` →
   `pdf.renderPdfBuffer`. This re-renders the markup in a hidden window with
@@ -263,10 +309,8 @@ config.js also saves `endBallMode` ("manual"/"auto").
 ## Known stubs and gaps
 
 - Coding screen:
-  - `overlayBowlCompute` and `overlayOverComp` use `Math.random` data.
-  - `overlayScorecard` is hardcoded CANA/OMN.
   - Remarks and Umpire overlays do not save.
-  - The header's Umpire buttons use hardcoded names.
+  - Bowling Compute has no speed column: ball speed is not recorded.
 - Reports: Video Playlist and Bulk Video Export are not wired; the Export Video
   and Play Video buttons only toast.
 - prototype.js: the `user-creation`, `app-config` and `shortcut-config` screens are static.

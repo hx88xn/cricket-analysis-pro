@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="stage.css" />
     <script src="stage.js"></script>
     <script src="recordings.js"></script>
+    <script src="scoring.js"></script>
   </head>
   <body>
     <div class="app coding-app">
@@ -130,6 +131,7 @@
           <div class="cb-title">This Over</div>
           <div class="log-toolbar">
             <span class="this-over" id="this-over"></span>
+            <button type="button" class="live-btn" data-live hidden title="Stop the replay and go back to the live video">&#9679; LIVE</button>
           </div>
           <div class="cb-title">Ball by Ball</div>
           <div class="innings-balls" id="innings-balls"></div>
@@ -164,6 +166,7 @@
               aria-label="Camera preview"
             ></video>
             <button type="button" class="video-close-btn" id="btn-video-close" title="Remove video — back to live camera" hidden>&#10005;</button>
+            <button type="button" class="live-btn live-btn-video" data-live hidden title="Stop the replay and go back to the live video">&#9679; LIVE</button>
             <div class="video-toolbar">
               <span class="video-icon monitor-icon" title="Save a screenshot">&#9635;</span>
               <span class="video-icon camera-icon" title="Toggle full screen">&#9673;</span>
@@ -189,7 +192,6 @@
             <div class="events-grid mid-actions">
               <button type="button" class="btn btn-block blue sm appeals-btn" id="btn-appeals" aria-pressed="false">Appeals</button>
               <button type="button" class="btn btn-block blue sm" data-overlay="remarks">Remarks</button>
-              <button type="button" class="btn btn-block blue sm" data-overlay="penalty">Penalty</button>
               <button type="button" class="btn btn-block blue sm" data-tag="pm">Play and Miss</button>
               <button type="button" class="btn btn-block blue sm" data-tag="edge">Edge</button>
               <button type="button" class="btn btn-block blue sm" id="btn-overthrow">Overthrow</button>
@@ -210,7 +212,7 @@
           <div class="pitch-wrap" id="pitch-wrap">
             <img
               class="pitch-map-img"
-              src="assets/pitch-map.png"
+              src="assets/pitch-map-flipped.png"
               width="776"
               height="596"
               alt="Pitch map: length zones and line; OTW, RTW, CD"

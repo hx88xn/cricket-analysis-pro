@@ -514,6 +514,32 @@ a.home-main-btn {
 }
 .video-close-btn:hover { background: rgba(224, 92, 92, 0.85); }
 
+/* Shown while a logged ball's clip replays: returns to the live feed. */
+.live-btn {
+  margin-left: auto;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(224, 92, 92, 0.7);
+  background: rgba(224, 92, 92, 0.16);
+  color: #ff8a8a;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+.live-btn:hover { background: rgba(224, 92, 92, 0.85); color: #fff; }
+.live-btn:focus-visible { outline: 2px solid #ff8a8a; outline-offset: 2px; }
+.live-btn[hidden] { display: none; }
+.live-btn-video {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  margin: 0;
+  background: rgba(10, 18, 30, 0.78);
+}
+
 /* Camera panel in element-fullscreen (◉ toolbar icon toggles it) */
 .video-panel:fullscreen { background: #000; }
 .video-panel:fullscreen .camera-preview {
@@ -1754,6 +1780,7 @@ body.edit-mode .app { outline: 2px solid rgba(240, 199, 97, 0.5); outline-offset
 .m-green { background: linear-gradient(180deg, #2bbd96, #1d8f71); }
 .m-yellow { background: linear-gradient(180deg, #e0b94b, #b8902f); }
 .m-red { background: linear-gradient(180deg, #d9645f, #b03e3a); }
+.m-blue { background: linear-gradient(180deg, #3f86d6, #2a62a8); }
 .m-dark { background: rgba(12, 25, 40, 0.92); border: 1px solid var(--border); }
 .m-btn:hover { filter: brightness(1.08); }
 

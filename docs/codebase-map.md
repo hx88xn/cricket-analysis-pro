@@ -16,6 +16,7 @@ Line numbers drift, so search for the function name.
 | `src/config.js` | 460 | Configuration page: DB management, shortcuts recorder, video tab, coding prefs |
 | `src/stage.js` / `stage.css` | — | 1920×1080 scale-to-fit, F11 fallback |
 | `src/recordings.js` | — | Clip folder naming shared by coding + Reports |
+| `src/scoring.js` | — | Ball decoding (`parseExt`) and scorecard maths (`battingCard`, `bowlingCard`, `overAgg`, `totals`, …) shared by coding + Reports |
 | `src/pdf.js` | — | `buildDocument`, `renderPdfBuffer` |
 | `src/styles.css` / `legacy.css` | — | Tokens in `:root` (`--bg`, `--surface*`, `--text*`, `--accent*`, `--success/--warning/--danger`, `--radius-*`); styles for index/config vs home/prototype |
 | `src/assets/` | — | field-map(-flipped).png, pitch-map(-flipped).png, logo-mark.svg, app-icon.png, fonts |
@@ -32,7 +33,7 @@ Line numbers drift, so search for the function name.
 | New DB column | `SCHEMA` + `ensureColumns()` in db.js, mapper (row → camelCase), save function |
 | New master option list | `MASTER_LISTS` in seed.js (`ensureMasters` back-fills), consumer `loadMasters()` in renderer.js |
 | New scoring field | renderer.js `state`, `serializeState()`, `applyMatch()` default, consumer in prototype.js reports |
-| New keypad key / extra | `getKeypadKeys`, `stageDelivery`/`logBall`, `extNum` (renderer.js) **and** `parseExt` (prototype.js) |
+| New keypad key / extra | `getKeypadKeys`, `stageDelivery`/`logBall`, `extNum` (renderer.js) **and** `parseExt` (scoring.js) |
 | New coding-screen overlay | `overlayX()` + `OVERLAYS` map (renderer.js), button `data-overlay="x"` in index.html, optional `SHORTCUT_TARGETS` + config.html field |
 | New Match Events item | `MATCH_EVENTS_NAV` + its overlay function in renderer.js |
 | New report tab | renderer fn + `REPORT_TABS` + `REPORT_RENDERERS` (prototype.js); optional `MR_SECTIONS` |

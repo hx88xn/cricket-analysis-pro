@@ -33,6 +33,7 @@ derived from the ball log. Plain HTML/CSS/vanilla JS: no bundler, framework, tes
 | `src/index.html` + `renderer.js` | Coding screen, `?match=<id>` |
 | `src/stage.js/.css` | Scales a 1920×1080 design canvas to the window |
 | `src/recordings.js` | Clip folder naming shared by coding + Reports (must match) |
+| `src/scoring.js` | Ball decoding + scorecard maths shared by coding (live scorecard, Bowling Compute, Over Comparison) and Reports |
 | `src/pdf.js` | Report HTML → PDF via hidden window |
 | `src/styles.css` vs `legacy.css` | `index`/`config` use styles.css; `home`/`prototype` (and PDFs) use legacy.css |
 
@@ -48,7 +49,7 @@ derived from the ball log. Plain HTML/CSS/vanilla JS: no bundler, framework, tes
 - `ext` encoding (shared by both files):
   - `""` or `0` is legal; `WDn`, `NBn`, `Bn`, `LBn` are extras; `Pn` is a penalty (default 5).
   - An optional `OTn` overthrow suffix never scores.
-  - Decoders: `extNum()` (renderer.js) and `parseExt()` (prototype.js). Change both together.
+  - Decoders: `extNum()` (renderer.js) and `parseExt()` (scoring.js). Change both together.
 - RBW is a separate −3..+3 rating, not an ext value and not a wicket.
 - Log rows use two-word short names; `outBatsman` keeps the full name (`sameBatsman()`).
 - Wagon and pitch coordinates depend on handedness: each ball stores `mirrored`, and
@@ -70,8 +71,7 @@ derived from the ball log. Plain HTML/CSS/vanilla JS: no bundler, framework, tes
   SVG, media uses blob: URLs.
 
 ## Known stubs (don't assume they work)
-- Coding screen: Bowling Compute and Over Comparison overlays show random data; the
-  Scorecard overlay is hardcoded CANA/OMN; Remarks and Umpire don't save.
+- Coding screen: Remarks and Umpire overlays don't save.
 - Reports: Video Playlist and Bulk Video Export are not wired.
 - prototype.js: the `user-creation`/`app-config`/`shortcut-config` screens are static.
 - `db.bowlingFigures` counts wickets via a stale `ext='RBW'`.

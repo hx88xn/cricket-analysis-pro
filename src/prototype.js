@@ -1537,54 +1537,8 @@ const rep = {
   filters: { battingCode: "", striker: "", bowler: "", wicket: "", runs: "", misc: "", fromOver: "", toOver: "" },
 };
 
-// ---- scoring helpers (mirror the coding screen's ball semantics) ----------
-
-// Decode a stored `ext` value. Legal deliveries advance the over; WD/NB do not.
-// B/LB are byes (not credited to the batter). Penalty defaults to 5.
-function parseExt(ext) {
-  let s = String(ext == null ? "" : ext).trim();
-  // Overthrows ride along as an "OTn" suffix ("OT2", "NBOT1", "B2OT1"). They
-  // annotate the ball but never score (the coding screen adds no runs for
-  // them), so strip before decoding — the letter-greedy match below would
-  // otherwise read "NBOT" as an unknown LEGAL type, or "OT2" as 2 phantom
-  // extra runs.
-  s = s.replace(/OT\d*/gi, "");
-  if (!s || s === "0") return { type: "", runs: 0, legal: true, bye: false };
-  const m = /^([A-Za-z]+)(\d*)/.exec(s);
-  const type = (m ? m[1] : "").toUpperCase();
-  let n = m && m[2] ? parseInt(m[2], 10) : 1;
-  if (type === "P") n = m && m[2] ? parseInt(m[2], 10) : 5;
-  return { type, runs: n, legal: !(type === "WD" || type === "NB"), bye: (type === "B" || type === "LB") };
-}
-const overIndexOf = (num) => parseInt(String(num).split(".")[0], 10) || 0; // 0-based
-const ballBat = (b) => { const e = parseExt(b.ext); return e.bye ? 0 : Math.max(0, +b.runs || 0); };
-const ballExtra = (b) => parseExt(b.ext).runs;
-const ballTeam = (b) => ballBat(b) + ballExtra(b);
-const isLegal = (b) => parseExt(b.ext).legal;
-const isWicket = (b) => !!b.wicket || b.tally === "W";
-// Log rows carry two-word short names (shortName on the coding screen) while
-// outBatsman keeps the full roster name — compare on the short form so a
-// three-word name still matches its own dismissal.
-const shortName2 = (n) => String(n || "").split(" ").slice(0, 2).join(" ");
-const sameBatsman = (a, b) => !!a && !!b && (a === b || shortName2(a) === shortName2(b));
-// Wickets credited to the bowler (run-outs / retired / obstruction are not).
-// Standard scorecard notation: "c SMITH b JONES", "run out (SMITH/CAREY)".
-// Balls saved before the Wickets popup recorded fielders keep the old wording.
-function howOutText(out) {
-  const how = out.how || "Out", b = out.bowler || "", f = out.fielders || [];
-  switch (how) {
-    case "Bowled": return `b ${b}`;
-    case "LBW": return `lbw b ${b}`;
-    case "Caught": return f[0] ? `c ${f[0]} b ${b}` : `Caught b ${b}`;
-    case "Caught & Bowled": return `c & b ${b}`;
-    case "Stumped": return f[0] ? `st ${f[0]} b ${b}` : `Stumped b ${b}`;
-    case "Hit Wicket": return `hit wicket b ${b}`;
-    case "Run Out": return f.length ? `run out (${f.join("/")})` : "run out";
-    default: return how;
-  }
-}
-
-const bowlerWicket = (b) => isWicket(b) && !/run\s*out|retired|obstruct|timed|handled/i.test(b.dismissal || "");
+// Ball decoding and the scorecard aggregates (parseExt, battingCard,
+// bowlingCard, …) live in scoring.js, shared with the coding screen.
 
 // ---- innings assembly -----------------------------------------------------
 
@@ -1647,109 +1601,6 @@ function filteredInnings() {
 }
 // Flatten to a single ball pool (for match-wide summaries).
 const allBalls = (inns) => inns.reduce((a, i) => a.concat(i.balls), []);
-
-// ---- aggregates -----------------------------------------------------------
-
-const num = (v, d = 2) => (Number.isFinite(v) ? v : 0).toFixed(d);
-const pct = (n, d) => (d ? (n / d) * 100 : 0);
-
-// Batting card: one row per striker, in order of first appearance.
-function battingCard(balls) {
-  const order = [], m = new Map();
-  for (const b of balls) {
-    if (!b.striker) continue;
-    if (!m.has(b.striker)) { m.set(b.striker, { name: b.striker, runs: 0, balls: 0, dots: 0, ones: 0, twos: 0, threes: 0, fours: 0, sixes: 0, out: null }); order.push(b.striker); }
-    const r = m.get(b.striker), e = parseExt(b.ext);
-    if (e.legal && !e.bye && e.type !== "WD") { // a ball faced (wides aren't faced)
-      r.balls += 1;
-      const bat = ballBat(b);
-      if (bat === 0) r.dots += 1;
-      else if (bat === 1) r.ones += 1;
-      else if (bat === 2) r.twos += 1;
-      else if (bat === 3) r.threes += 1;
-      else if (bat === 4) r.fours += 1;
-      else if (bat === 6) r.sixes += 1;
-      r.runs += bat;
-    } else if (e.legal && e.bye) {
-      // a legal bye is still a ball faced (the coding screen counts it), just
-      // never credited to the batter — a dot from his point of view
-      r.balls += 1; r.dots += 1;
-    } else if (e.type === "NB") { r.runs += ballBat(b); }
-  }
-  // dismissals (outBatsman is the full roster name; row keys are short names)
-  for (const b of balls) {
-    if (!isWicket(b) || !b.outBatsman) continue;
-    const key = m.has(b.outBatsman) ? b.outBatsman : (m.has(shortName2(b.outBatsman)) ? shortName2(b.outBatsman) : null);
-    if (key) m.get(key).out = { how: b.dismissal || "Out", bowler: b.bowler, fielders: b.fielders || [] };
-  }
-  return order.map((n) => {
-    const r = m.get(n), scoring = r.balls - r.dots;
-    return { ...r, sr: pct(r.runs, r.balls), rss: scoring ? r.runs / scoring : 0, dbPct: pct(r.dots, r.balls) };
-  });
-}
-
-// Bowling card: one row per bowler.
-function bowlingCard(balls) {
-  const order = [], m = new Map();
-  for (const b of balls) {
-    if (!b.bowler) continue;
-    if (!m.has(b.bowler)) { m.set(b.bowler, { name: b.bowler, balls: 0, runs: 0, wkts: 0, dots: 0, wides: 0, noballs: 0, fours: 0, sixes: 0, maidenRuns: {}, }); order.push(b.bowler); }
-    const r = m.get(b.bowler), e = parseExt(b.ext);
-    if (e.legal) r.balls += 1;
-    if (e.type === "WD") r.wides += e.runs;
-    if (e.type === "NB") r.noballs += 1;
-    // runs conceded: everything except byes/leg-byes
-    r.runs += e.bye ? 0 : (ballBat(b) + (e.type === "WD" || e.type === "NB" ? e.runs : (e.type === "P" ? e.runs : 0)));
-    if (ballTeam(b) === 0 && e.legal) r.dots += 1;
-    if (ballBat(b) === 4) r.fours += 1;
-    if (ballBat(b) === 6) r.sixes += 1;
-    if (bowlerWicket(b)) r.wkts += 1;
-  }
-  return order.map((n) => {
-    const r = m.get(n), oversBalls = r.balls, ov = `${Math.floor(oversBalls / 6)}.${oversBalls % 6}`;
-    return { ...r, oversBalls, overs: ov, econ: oversBalls ? r.runs / (oversBalls / 6) : 0, avg: r.wkts ? r.runs / r.wkts : 0, srate: r.wkts ? oversBalls / r.wkts : 0, dbPct: pct(r.dots, oversBalls) };
-  });
-}
-
-// Per-over totals for Manhattan / Worm / Over Comparison.
-function overAgg(balls) {
-  const overs = new Map();
-  for (const b of balls) {
-    const oi = overIndexOf(b.num);
-    if (!overs.has(oi)) overs.set(oi, { over: oi, runs: 0, wkts: 0, balls: 0, bowler: b.bowler });
-    const o = overs.get(oi);
-    o.runs += ballTeam(b);
-    if (isWicket(b)) o.wkts += 1;
-    if (isLegal(b)) o.balls += 1;
-  }
-  return [...overs.values()].sort((a, b) => a.over - b.over);
-}
-
-// Team total from a ball list: { runs, wkts, balls, extras }.
-function totals(balls) {
-  let runs = 0, wkts = 0, ballsLegal = 0, extras = 0;
-  for (const b of balls) { runs += ballTeam(b); if (isWicket(b)) wkts += 1; if (isLegal(b)) ballsLegal += 1; extras += ballExtra(b); }
-  return { runs, wkts, balls: ballsLegal, extras };
-}
-
-// Partnerships: segments of consecutive balls between wickets.
-function partnerships(balls) {
-  const list = []; let seg = null, wkt = 0;
-  for (const b of balls) {
-    if (!seg) seg = { p1: b.striker, p2: b.nonstr, runs: 0, balls: 0, start: b.num, end: b.num };
-    seg.runs += ballTeam(b); if (isLegal(b)) seg.balls += 1; seg.end = b.num;
-    if (isWicket(b)) { wkt += 1; list.push({ wkt, ...seg }); seg = null; }
-  }
-  if (seg) { wkt += 1; list.push({ wkt, ...seg }); }
-  return list.map((p) => ({ ...p, rr: p.balls ? (p.runs / p.balls) * 6 : 0 }));
-}
-
-// Extras breakdown across a ball list.
-function extraBreakdown(balls) {
-  const o = { WD: 0, NB: 0, B: 0, LB: 0, P: 0 };
-  for (const b of balls) { const e = parseExt(b.ext); if (e.type in o) o[e.type] += e.runs; }
-  return o;
-}
 
 // Wicket-type breakdown.
 function wicketBreakdown(balls) {
@@ -1871,7 +1722,11 @@ function ballVidAttrs(b, innings) {
   // No innings means the clip can't be addressed (the Player Performance wagons
   // reuse these renderers with balls that carry none) — leave the mark inert.
   if (!inn || !/^\d+\.\d+/.test(num)) return "";
-  return ` data-ball="${esc(num)}" data-inn="${esc(String(inn))}"`
+  // A ball inserted by hand on the coding screen was never filmed.
+  if (b && b.noClip) return "";
+  // clipKey: the label the clip was saved under, kept when the over is renumbered.
+  const clip = String((b && b.clipKey) || num);
+  return ` data-ball="${esc(num)}" data-clip="${esc(clip)}" data-inn="${esc(String(inn))}"`
     + ` title="Play video for ball ${esc(num)}"`;
 }
 
@@ -1940,13 +1795,13 @@ function startClip(v) {
   else v.addEventListener("loadedmetadata", onMeta, { once: true });
 }
 
-async function playBallVideo(num, innings) {
+async function playBallVideo(num, innings, clipKey) {
   // The clip filename carries the over and the 1-based ball within it, which is
   // exactly the leading "<over>.<ball>" of the stamp. The trailing "+" on an
   // illegal ball is dropped: the coding screen labels a wide's clip with the
   // ball number it will still bowl, so the two share a label and the first
   // match on disk wins — the same resolution the coding screen's player uses.
-  const m = /^(\d+)\.(\d+)/.exec(String(num));
+  const m = /^(\d+)\.(\d+)/.exec(String(clipKey || num));
   if (!m) return;
   const body = openBallVideoShell(num);
   const say = (msg) => { body.innerHTML = `<p class="rep-vid-msg">${esc(msg)}</p>`; };
@@ -2096,11 +1951,13 @@ function reportWickets(inns) {
 // Wagon-ball helpers. A saved wagon point lives in the coding screen's 642x640
 // overlay space (centre 324.5,312.5) — but in the orientation of whichever
 // field artwork was active: the coding screen mirrors the wheel and pitch map
-// with the striker's handedness (b.mirrored, true = right-hander / flipped
-// artwork, where the off side is the RIGHT half of the screen). Reports draw
+// with the striker's handedness (b.mirrored, true = field-map-flipped.png
+// artwork, where the off side is the RIGHT half of the screen — left-handers
+// now; right-handers in matches coded before the handedness fix). Reports draw
 // everything in the reference's fixed orientation (off side left, like the
-// unflipped artwork), so x flips for mirrored balls. Legacy balls without the
-// flag are treated as right-handed — the common case.
+// unflipped artwork), so x flips for mirrored balls. The flag records the
+// artwork, not the batter, so both periods read back correctly. Legacy balls
+// without the flag predate it and were coded on the flipped artwork.
 const hasWagon = (b) => b.wagon && typeof b.wagon.x === "number";
 const ballMirrored = (b) => (b.mirrored !== undefined ? !!b.mirrored : true);
 const wagonCanonX = (b) => (ballMirrored(b) ? 649 - b.wagon.x : b.wagon.x);
@@ -2242,8 +2099,8 @@ function pitchGrid(balls, which = "pitch") {
   let plotted = 0;
   for (const b of balls) {
     const p = pitchPointOf(b, which); if (!p) continue;
-    // pitch-map.png (right-hander) runs WIDE D.L → WIDE O.O left-to-right —
-    // the reverse of the report's lanes — so mirrored balls flip x
+    // Mirrored balls were coded on pitch-map.png, which runs WIDE D.L → WIDE O.O
+    // left-to-right — the reverse of the report's lanes — so they flip x
     const px = ballMirrored(b) ? 100 - p.x : p.x;
     const row = Math.min(5, Math.max(0, Math.floor((p.y / 100) * 6)));
     const col = Math.min(4, Math.max(0, Math.floor((px / 100) * 5)));
@@ -3262,7 +3119,7 @@ function initReports(root) {
     // A single delivery was clicked — play its saved clip. Checked last so the
     // controls above (which can sit inside a ball row) keep their own action.
     const bv = e.target.closest("[data-ball]");
-    if (bv) { playBallVideo(bv.dataset.ball, bv.dataset.inn); }
+    if (bv) { playBallVideo(bv.dataset.ball, bv.dataset.inn, bv.dataset.clip); }
   });
 
   renderActiveReport();
@@ -3297,6 +3154,7 @@ async function buildMatchRegistration() {
 
   const umpires = reg.officials.filter((o) => o.role === "Umpire");
   const referees = reg.officials.filter((o) => o.role === "Match Referee");
+  const scorers = reg.officials.filter((o) => o.role === "Scorer");
   const sel = (id, items, getV, getL, placeholder = "Select") =>
     `<select class="field-select" id="${id}"><option value="">${placeholder}</option>${optionList(items, getV, getL)}</select>`;
 
@@ -3319,6 +3177,7 @@ async function buildMatchRegistration() {
         <label class="field-label">Umpire 2</label>${sel("rg-ump2", umpires, (o) => o.id, (o) => o.name)}
         <label class="field-label">Umpire 3</label>${sel("rg-ump3", umpires, (o) => o.id, (o) => o.name)}
         <label class="field-label">Match Referee</label>${sel("rg-ref", referees, (o) => o.id, (o) => o.name)}
+        <label class="field-label">Scorer</label>${sel("rg-scorer", scorers, (o) => o.id, (o) => o.name)}
         <label class="field-label">Phase</label><input class="field-control" id="rg-phase" placeholder="Group / Super 8 / Final" />
         <label class="field-label">Team / Ref ID</label><input class="field-control" id="rg-refid" />
         <label class="field-label">Match Result</label><input class="field-control" id="rg-result" />
@@ -3602,12 +3461,13 @@ async function loadMatchIntoForm(id, root, matches) {
   const loadedComp = reg.competitions.find((c) => c.id === m.competitionId);
   populateTeamSelects(root, loadedComp, m.teamA && m.teamA.id, m.teamB && m.teamB.id);
   populateOfficialSelects(root, loadedComp, {
-    ump1: m.umpire1Id, ump2: m.umpire2Id, ump3: m.umpire3Id, ref: m.refereeId,
+    ump1: m.umpire1Id, ump2: m.umpire2Id, ump3: m.umpire3Id, ref: m.refereeId, scorer: m.scorerId,
   });
   setSelectValue(root, "#rg-ump1", m.umpire1Id, officialName(m.umpire1Id));
   setSelectValue(root, "#rg-ump2", m.umpire2Id, officialName(m.umpire2Id));
   setSelectValue(root, "#rg-ump3", m.umpire3Id, officialName(m.umpire3Id));
   setSelectValue(root, "#rg-ref", m.refereeId, officialName(m.refereeId));
+  setSelectValue(root, "#rg-scorer", m.scorerId, m.scorerName || officialName(m.scorerId));
   setVal("#rg-name", m.matchName);
   setSelectValue(root, "#rg-type", m.matchType);
   setVal("#rg-overs", m.overs);
@@ -3661,7 +3521,7 @@ function clearRegForm(root) {
   reg.A = emptySide();
   reg.B = emptySide();
   ["#rg-comp", "#rg-name", "#rg-type", "#rg-venue", "#rg-home", "#rg-away",
-   "#rg-ump1", "#rg-ump2", "#rg-ump3", "#rg-ref", "#rg-date",
+   "#rg-ump1", "#rg-ump2", "#rg-ump3", "#rg-ref", "#rg-scorer", "#rg-date",
    "#rg-phase", "#rg-refid", "#rg-result", "#rg-points-a", "#rg-points-b"].forEach((s) => {
     const el = root.querySelector(s);
     if (el) el.value = "";
@@ -3716,12 +3576,13 @@ function populateOfficialSelects(root, comp, keep) {
   fill("#rg-ump2", umpires, k.ump2);
   fill("#rg-ump3", umpires, k.ump3);
   fill("#rg-ref", officialsForCompetition(reg.officials, comp, "Match Referee"), k.ref);
+  fill("#rg-scorer", officialsForCompetition(reg.officials, comp, "Scorer"), k.scorer);
 }
 
 // Current official selections, so a repopulate can preserve them.
 function currentOfficialSelections(root) {
   const v = (sel) => (root.querySelector(sel) || {}).value || "";
-  return { ump1: v("#rg-ump1"), ump2: v("#rg-ump2"), ump3: v("#rg-ump3"), ref: v("#rg-ref") };
+  return { ump1: v("#rg-ump1"), ump2: v("#rg-ump2"), ump3: v("#rg-ump3"), ref: v("#rg-ref"), scorer: v("#rg-scorer") };
 }
 
 const officialName = (id) => ((reg.officials || []).find((o) => o.id === id) || {}).name || id || "";
@@ -3855,6 +3716,9 @@ async function initMatchRegistration(root) {
       }
     }
 
+    const xiWarning = playingXIWarning([[reg.A.name || "Team A", reg.A.xi.length], [reg.B.name || "Team B", reg.B.xi.length]]);
+    if (xiWarning && !window.confirm(xiWarning)) return;
+
     const sideOut = (s) => ({
       id: s.teamId, name: s.name, code: s.code,
       squad: s.players.map((p) => p.id),
@@ -3878,6 +3742,10 @@ async function initMatchRegistration(root) {
       umpire2Id: root.querySelector("#rg-ump2").value,
       umpire3Id: root.querySelector("#rg-ump3").value,
       refereeId: root.querySelector("#rg-ref").value,
+      // Sent every time: saveMatch writes the scorer columns, so leaving it out
+      // would wipe a scorer allocated from the Fixtures list.
+      scorerId: root.querySelector("#rg-scorer").value,
+      scorerName: officialName(root.querySelector("#rg-scorer").value),
       teamA: sideOut(reg.A),
       teamB: sideOut(reg.B),
       // A newly registered match (or a fixture being completed here) starts at
@@ -4016,6 +3884,15 @@ function groundBowlEnds(ground) {
   return a && b && a !== b ? [a, b] : ["FAR END", "NEAR END"];
 }
 
+// A side normally takes the field with 11. Fewer (or more) is allowed — a
+// side can be short — but is usually a selection slip, so the scorer confirms.
+function playingXIWarning(sides) {
+  const off = sides.filter(([, n]) => n !== 11);
+  if (!off.length) return "";
+  const list = off.map(([name, n]) => `${String(name).toUpperCase()} has ${n} player${n === 1 ? "" : "s"}`).join(" and ");
+  return `${list} in the Playing XI. A match normally starts with 11 a side.\n\nContinue anyway?`;
+}
+
 function playerOptions(players, selectedId) {
   return [`<option value="">Select</option>`]
     .concat(players.map((p) =>
@@ -4032,6 +3909,8 @@ async function openTossPopup(matchId, refresh) {
   if (!(sides.A.playingXIPlayers || []).length || !(sides.B.playingXIPlayers || []).length) {
     return toast("Both teams need a playing XI before the toss — finish team selection first.", true);
   }
+  const xiWarning = playingXIWarning([[sides.A.name || "Team A", sides.A.playingXIPlayers.length], [sides.B.name || "Team B", sides.B.playingXIPlayers.length]]);
+  if (xiWarning && !window.confirm(xiWarning)) return;
 
   // Pre-fill from a previously recorded toss (the popup can be reopened).
   let wonSide = match.tossWonBy && match.tossWonBy === sides.B.code ? "B"
@@ -4194,6 +4073,7 @@ async function buildFixtures() {
   // Competition Master (all officials of the role when it has no allocation).
   const umpires = officialsForCompetition(fx.officials, comp, "Umpire");
   const referees = officialsForCompetition(fx.officials, comp, "Match Referee");
+  const fxScorers = officialsForCompetition(fx.officials, comp, "Scorer");
   const compTeams = comp && comp.teamIds && comp.teamIds.length
     ? fx.teams.filter((t) => comp.teamIds.includes(t.id)) : fx.teams;
   const sel = (id, items, getV, getL, ph = "Select") =>
@@ -4214,6 +4094,7 @@ async function buildFixtures() {
           <label class="field-label">Home Team *</label>${sel("fx-home", compTeams, (t) => t.id, (t) => t.name)}
           <label class="field-label">Umpire 1</label>${sel("fx-ump1", umpires, (o) => o.id, (o) => o.name)}
           <label class="field-label">Umpire 3</label>${sel("fx-ump3", umpires, (o) => o.id, (o) => o.name)}
+          <label class="field-label">Scorer</label>${sel("fx-scorer", fxScorers, (o) => o.id, (o) => o.name)}
         </div>
         <div class="form-grid fx-grid" style="grid-template-columns: 180px 1fr;">
           <label class="field-label">Match Type</label>
@@ -4276,7 +4157,7 @@ async function initFixtures(root) {
   const setEditing = (id) => { fx.editingId = id; q("#fx-save").textContent = id ? "Update" : "Save"; delBtn.disabled = !id; };
 
   const clear = () => {
-    ["#fx-name", "#fx-date", "#fx-home", "#fx-away", "#fx-ump1", "#fx-ump2", "#fx-ump3", "#fx-ref", "#fx-venue"].forEach((s) => { q(s).value = ""; });
+    ["#fx-name", "#fx-date", "#fx-home", "#fx-away", "#fx-ump1", "#fx-ump2", "#fx-ump3", "#fx-ref", "#fx-scorer", "#fx-venue"].forEach((s) => { q(s).value = ""; });
     q("#fx-time").value = "00:00"; q("#fx-overs").value = "20";
     q("#fx-neutral").checked = false; q("#fx-daynight").checked = true;
     setEditing(null);
@@ -4320,7 +4201,7 @@ async function initFixtures(root) {
     // de-allocated from the competition, so editing can't silently drop them.
     const offName = (id) => ((fx.officials || []).find((o) => o.id === id) || {}).name || id || "";
     [["#fx-ump1", m.umpire1Id], ["#fx-ump2", m.umpire2Id], ["#fx-ump3", m.umpire3Id],
-     ["#fx-ref", m.refereeId]].forEach(([sel, id]) => {
+     ["#fx-ref", m.refereeId], ["#fx-scorer", m.scorerId]].forEach(([sel, id]) => {
       q(sel).value = "";
       setSelectValue(root, sel, id, offName(id));
     });
@@ -4368,8 +4249,7 @@ async function initFixtures(root) {
     const matchDate = `${isoToDMY(dateVal)} ${timeVal}`;
     const name = q("#fx-name").value.trim()
       || `${(home && home.code) || ""}VS${(away && away.code) || ""}${ddmmyy(dateVal)}`.toUpperCase();
-    // Preserve an already-allocated scorer when updating an existing fixture.
-    const prev = (tableEl._items || []).find((x) => x.id === fx.editingId);
+    const scorerId = q("#fx-scorer").value;
     const match = {
       id: fx.editingId || undefined,
       competitionId: comp.id, competitionName: comp.name,
@@ -4378,7 +4258,7 @@ async function initFixtures(root) {
       neutralVenue: q("#fx-neutral").checked, dayNight: q("#fx-daynight").checked,
       umpire1Id: q("#fx-ump1").value, umpire2Id: q("#fx-ump2").value, umpire3Id: q("#fx-ump3").value,
       refereeId: q("#fx-ref").value,
-      scorerId: prev ? prev.scorerId : "", scorerName: prev ? prev.scorerName : "",
+      scorerId, scorerName: ((fx.officials || []).find((o) => o.id === scorerId) || {}).name || "",
       // Initial details only — no XI yet. Status drives the TEAM SELECTION flow.
       teamA: { id: homeId, name: home ? home.name : "", code: home ? home.code : "" },
       teamB: { id: awayId, name: away ? away.name : "", code: away ? away.code : "" },

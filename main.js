@@ -355,6 +355,55 @@ ipcMain.handle("recordings:clip", async (_event, folderName, innings, over, ball
   }
 });
 
+// Replace the clip saved for one ball with a video the user picks (Edit Ball).
+// The new file is copied in under the ball's INN/OVER/BALL label so playback,
+// counts and the Movie Organiser find it. The old clip is moved into a
+// "replaced" subfolder rather than deleted, so a wrong pick can be undone by
+// hand; clip lookups only read the match folder itself, never that subfolder.
+ipcMain.handle("recordings:replaceClip", async (event, folderName, innings, over, ball) => {
+  const cfg = loadConfig();
+  const root = (cfg.recordingsPath || "").trim();
+  if (!root) return { ok: false, reason: "no-root" };
+  const sub = safeSubpath(folderName);
+  const dir = sub ? path.join(root, sub) : root;
+  const label = `INN${Number(innings)}-OVER${Number(over)}-BALL${Number(ball)}`;
+  const videoExt = /\.(webm|mp4|mov|mkv|avi|m4v)$/i;
+
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+    title: `Replace the video for ${label}`,
+    properties: ["openFile"],
+    filters: [{ name: "Videos", extensions: ["webm", "mp4", "mov", "mkv", "avi", "m4v"] }],
+  });
+  if (canceled || !filePaths?.length) return { ok: false, canceled: true };
+  const source = filePaths[0];
+  const ext = path.extname(source).toLowerCase();
+  if (!videoExt.test(ext)) return { ok: false, reason: "not-a-video" };
+
+  try {
+    await fs.promises.mkdir(dir, { recursive: true });
+    const rx = new RegExp(`${label}(?![0-9])`);
+    const old = (await fs.promises.readdir(dir)).filter((n) => rx.test(n) && videoExt.test(n));
+    // Keep the existing name (and so any configured prefix); a ball that never
+    // had a clip gets the capture screen's default name.
+    const base = old.length ? old[0].replace(videoExt, "") : `cricket-capture-${label}`;
+    const target = path.join(dir, `${base}${ext}`);
+    if (path.resolve(source) === path.resolve(target)) return { ok: false, reason: "same-file" };
+    if (old.length) {
+      const backup = path.join(dir, "replaced");
+      await fs.promises.mkdir(backup, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      for (const n of old) {
+        await fs.promises.rename(path.join(dir, n), path.join(backup, `${n.replace(videoExt, "")}-${stamp}${path.extname(n)}`));
+      }
+    }
+    await fs.promises.copyFile(source, target);
+    return { ok: true, name: path.basename(target), replaced: old.length };
+  } catch (e) {
+    return { ok: false, reason: "copy-failed", error: String((e && e.message) || e) };
+  }
+});
+
 // List the saved clips for a match (optionally one innings), sorted by over/ball,
 // for the Movie Organiser. Parses the OVER/BALL label out of each filename.
 ipcMain.handle("recordings:list", async (_event, folderName, innings) => {

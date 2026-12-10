@@ -137,7 +137,11 @@ async function refreshDatabasePath() {
 // ===========================================================================
 // Video tab — live preview, device/resolution selection, overlay + capture.
 // ===========================================================================
-const VIDEO_RESOLUTIONS = ["640x480", "1024x768", "1280x720", "1920x1080"];
+// 720x576 / 720x480 are the native PAL / NTSC sizes of analog USB capture
+// cards. Asked for a larger size, such a card can pad its picture with black
+// instead of scaling it, so the feed sits small inside the frame.
+const VIDEO_RESOLUTIONS = ["640x480", "720x480", "720x576", "1024x768", "1280x720", "1920x1080"];
+const RESOLUTION_NOTES = { "720x480": "Analog NTSC", "720x576": "Analog PAL" };
 const VIDEO_BITRATES = { High: 8_000_000, Medium: 4_000_000, Low: 1_500_000 };
 
 let vidStream = null;     // current preview stream
@@ -160,7 +164,25 @@ function vidConstraints(withAudio) {
   return { video, audio: !!withAudio };
 }
 
+// The size the device actually delivers can differ from the one requested (the
+// request is only a preference). Showing it makes a padded analog feed obvious.
+function showActualResolution(preview) {
+  const out = vidEl("vid-actual");
+  if (!out) return;
+  const show = () => {
+    const w = preview.videoWidth, h = preview.videoHeight;
+    if (!w || !h) return;
+    const asked = vidEl("vid-resolution").value;
+    out.hidden = false;
+    out.textContent = `${w}x${h}` === asked
+      ? `Camera is sending ${w}x${h}.`
+      : `Camera is sending ${w}x${h} (asked for ${asked}). If the picture has black borders, choose the camera's own size.`;
+  };
+  if (preview.videoWidth) show(); else preview.addEventListener("loadedmetadata", show, { once: true });
+}
+
 function vidStopStream() {
+  if (vidEl("vid-actual")) vidEl("vid-actual").hidden = true;
   if (vidStream) { vidStream.getTracks().forEach((t) => t.stop()); vidStream = null; }
   vidEl("vid-preview").srcObject = null;
 }
@@ -175,6 +197,7 @@ async function vidStartPreview(withAudio) {
     preview.srcObject = vidStream;
     await preview.play().catch(() => {});
     vidEl("vid-ph").hidden = true;
+    showActualResolution(preview);
     return vidStream;
   } catch (e) {
     console.error(e);
@@ -270,7 +293,7 @@ async function initVideoTab(cfg) {
   if (resSelect && !resSelect.options.length) {
     VIDEO_RESOLUTIONS.forEach((r) => {
       const opt = document.createElement("option");
-      opt.value = r; opt.textContent = `${r} RGB`;
+      opt.value = r; opt.textContent = RESOLUTION_NOTES[r] ? `${r} RGB (${RESOLUTION_NOTES[r]})` : `${r} RGB`;
       resSelect.appendChild(opt);
     });
   }

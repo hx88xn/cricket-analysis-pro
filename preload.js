@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld("cricketApp", {
     ipcRenderer.invoke("recordings:count", folderName, innings),
   getBallClip: (folderName, innings, over, ball) =>
     ipcRenderer.invoke("recordings:clip", folderName, innings, over, ball),
+  replaceBallClip: (folderName, innings, over, ball) =>
+    ipcRenderer.invoke("recordings:replaceClip", folderName, innings, over, ball),
   listRecordings: (folderName, innings) =>
     ipcRenderer.invoke("recordings:list", folderName, innings),
   getClipBytes: (folderName, name) =>
