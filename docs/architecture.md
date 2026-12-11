@@ -140,12 +140,18 @@ opens Match Results. Undo: `pushHistory()` keeps 60 entries in memory and 10 are
   8 `WAGON_REGIONS`.
   - Hovering for 2 s opens the placements menu.
   - Right-click opens Fielding Events → fielder → net runs saved (−4..+4).
-- Keypad: the extra type and the runs are staged separately, in either order
-  (`stageExtra`/`stageRun`), and `deliveryScore()` turns them into the Laws scoring
-  (W then 2 = three wides; NB then 4 = 1 extra + 4 to the batter, a ball faced; LB then
-  1 = a leg-bye that rotates strike). The **Pen** key opens `overlayPenalty`: runs
-  (default 5) to the batting side are staged on the ball as `Pn`; a fielding-side award
-  is only recorded in `state.penalties` (not added to the other innings).
+- Keypad: the extras and the runs are staged separately, in either order
+  (`stageExtra`/`stageRun`). `nextSelection()` applies the combination rules (WD and
+  NB replace each other; LB/B with NB are byes off the no-ball; no byes on a wide;
+  penalty goes with anything) and `deliveryScore()` turns the selection into the Laws
+  scoring (W then 2 = three wides; NB then 4 = 1 extra + 4 to the batter, a ball faced;
+  NB, LB, 2 = 1 no-ball + 2 leg-byes, a ball faced, bowler charged 1). The **Penalty**
+  key opens `overlayPenalty`: runs (default 5) to the batting side are staged on the
+  ball as `Pn`, and a second press takes them off (`removeStagedPenalty`); a
+  fielding-side award is only recorded in `state.penalties`.
+- Off a wide or no-ball only the dismissals in `DISMISSALS_OFF_EXTRA` are possible:
+  the Wickets popup greys out the rest, and an extra that would rule out a staged
+  wicket is refused (`dismissalAllowed`).
 - Events grid: Overthrow (0–6) becomes the `OTn` ext suffix. RBW (−3..+3) is an
   external rating that adds no runs and is not a wicket. Both buttons light up with
   their staged value (`syncEventMarks`). Tags: Play and Miss, Edge, Free Hit, Key
@@ -154,9 +160,21 @@ opens Match Results. Undo: `pushHistory()` keeps 60 entries in memory and 10 are
   suffix built by `bowlerLabel`).
 - Number keys are handled by `wireRunKeys` (4/6 ask boundary or ran). Configurable
   shortcuts go through `SHORTCUT_TARGETS`/`wireShortcuts`.
-- Edit Mode and double-clicking a log row both use `overlayEditBall`, which can
+- Edit Mode opens the ball highlighted in the Ball by Ball list, or, with none
+  highlighted, asks for innings / over / ball (`overlayEditMode`). It and
+  double-clicking a log row both use `overlayEditBall`, which can
   also edit `prevInningsLog`, and replace the ball's clip (`replaceBallClip` →
   `recordings:replaceClip`; the old file moves to the match folder's `replaced/`).
+  Saving the form goes through `applyRowChange`, which takes the ball off the live
+  totals, applies the change, puts it back and renumbers the over.
+- Edit On-Screen Inputs (`enterBallInputEdit`): an amber frame and the
+  `showEditBanner()` bar (ball, innings, Done Editing) mark the mode. Until Done Editing, the wagon, pitch,
+  grids and tags write into the saved ball, and the keypad and number keys re-score
+  it (`stageRun`/`stageExtra` → `rescoreEditedBall`; Overthrow/RBW → `editBallEvent`)
+  instead of staging the live delivery. Wicket and Penalty keys are refused there.
+- Clicking a log row, or a chip in This Over / Ball by Ball, goes through
+  `selectLoggedBall`: highlights the row and chips (opening a collapsed over), shows
+  the ball's wagon / pitch inputs and loads its clip (`showBallInputs`).
 - Right-click a log row (`openBallRowMenu`): Insert Ball Before/After
   (`overlayInsertBall`), Remove Ball (`removeBall`), Edit Ball. The live counters
   follow (`applyBallToTotals`, `rebuildThisOver`) and the over is renumbered
@@ -217,14 +235,20 @@ in prototype.js's Reports engine.
 Rows are built by `row()`: `{num, bowler, striker, nonstr, bowl, shot, runs, ext, marked, …}`
 plus tags such as `pitch`, `height`, `wagon`, `placement`, `mirrored`, `dismissal`,
 `outBatsman` and fielding data. `clipKey` is the stamp the ball's clip was saved under
-(kept when insert/remove renumbers the over); `noClip` marks a ball inserted by hand.
+(kept when insert/remove renumbers the over); `noClip` marks a ball inserted by hand
+with no video yet; Edit Ball → Add Video Clip gives it a free slot (`insertedClipKey`:
+`OVER<o>-BALL10` upward, clear of live captures) and sets its `clipKey`.
 - `ext`:
   - `""` or `0` is a legal ball.
-  - `WDn` is n wides in total (1 + runs run), `NBn` a no-ball (its bat runs are in
+  - `WDn` is n wides in total (1 + runs run), `NB` a no-ball (its bat runs are in
     `runs`), `Bn`/`LBn` byes/leg-byes.
   - `Pn` is a penalty (a bare `P` decodes as 5, so new rows always write the number).
+  - Parts combine with `+`, the wide or no-ball first: `NB+LB2`, `NB+B3` (byes off a
+    no-ball), and `Pn` after anything (`WD2+P5`, `LB2+P5`). Single-part values are the
+    old encoding, so older saves read unchanged.
   - An optional `OTn` overthrow suffix never scores.
-  - Decoders: `extNum()` in renderer.js and `parseExt()` in src/scoring.js.
+  - Written only by `deliveryScore()` → `code` (+ `extCell` for the overthrow) and
+    decoded only by `parseExt()` in src/scoring.js (`extNum()` in renderer.js calls it).
 - Wickets: `dismissal`, `outBatsman`, `fielders` (catcher / keeper / up to two run-out
   fielders). `DISMISSAL_RULES` (renderer.js) decides which fields the Wickets popup asks
   for and whether the bowler is credited; `howOutText` (prototype.js) prints the

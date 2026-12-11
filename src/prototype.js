@@ -1842,7 +1842,7 @@ function reportStatistics(inns) {
   const src = [];
   inns.forEach((i) => i.balls.forEach((b) => {
     const e = parseExt(b.ext);
-    rows.push([...meta, i.innings, i.batCode, b.num, b.striker, b.nonstr, b.bowler, b.bowl || "", b.shot || "", ballBat(b), e.type ? e.type + (e.runs > 1 ? e.runs : "") : "", isWicket(b) ? "W" : "", b.dismissal || ""]);
+    rows.push([...meta, i.innings, i.batCode, b.num, b.striker, b.nonstr, b.bowler, b.bowl || "", b.shot || "", ballBat(b), e.label, isWicket(b) ? "W" : "", b.dismissal || ""]);
     src.push({ b, innings: i.innings });
   }));
   const SIZE = 18, pages = Math.max(1, Math.ceil(rows.length / SIZE));
@@ -2337,12 +2337,12 @@ function reportCommentary(inns) {
     const blocks = [...overs.entries()].sort((a, b) => b[0] - a[0]).map(([oi, bs]) => {
       const runs = bs.reduce((a, b) => a + ballTeam(b), 0), wk = bs.filter(isWicket).length;
       const lines = bs.slice().reverse().map((b) => {
-        const bat = ballBat(b), e = parseExt(b.ext), badge = isWicket(b) ? "W" : (e.type ? e.type : bat);
+        const bat = ballBat(b), e = parseExt(b.ext), badge = isWicket(b) ? "W" : (e.label || bat);
         const cls = isWicket(b) ? "wk" : bat >= 4 ? "bd" : "";
         const extra = ballCallouts(b, i.innings);
         const lead = isWicket(b)
           ? `OUT ! ${esc(b.dismissal || "Wicket")}, Wicket Player is ${esc(b.outBatsman || b.striker)}`
-          : `${bat === 0 ? "No Runs" : `${bat} Run${bat === 1 ? "" : "s"}`}${e.type ? " , " + e.type : ""}`;
+          : `${bat === 0 ? "No Runs" : `${bat} Run${bat === 1 ? "" : "s"}`}${e.label ? " , " + e.label : ""}`;
         return `<div class="rep-cm-ball"${ballVidAttrs(b, i.innings)}><span class="rep-cm-badge ${cls}">${badge}</span><span class="rep-cm-num">${esc(b.num)}</span><span class="rep-cm-txt"><b>${esc(b.bowler)} to ${esc(b.striker)}</b><br>${lead}${extra ? " , " + extra : ""}</span></div>`;
       }).join("");
       return `<div class="rep-cm-over"><div class="rep-cm-overhead">Over ${oi + 1} — ${runs} run${runs === 1 ? "" : "s"}${wk ? `, ${wk} wkt` : ""}</div>${lines}</div>`;
@@ -2613,7 +2613,7 @@ function reportBoundaryNextBall(inns) {
       // individually rather than the row as a whole.
       rows.push(`<tr><td class="rep-l">${esc(i.batCode)}</td><td${ballVidAttrs(b, i.innings)}>${esc(b.num)}</td><td class="rep-l">${esc(b.bowler || "")}</td><td class="rep-l">${esc(b.striker || "")}</td><td>${bat}</td>
         <td${nx ? ballVidAttrs(nx, i.innings) : ""}>${nx ? esc(nx.num) : "—"}</td><td class="rep-l">${nx ? esc(nx.striker || "") : "—"}</td><td>${nx ? ballBat(nx) : "—"}</td>
-        <td>${nx ? (isWicket(nx) ? "W" : (parseExt(nx.ext).type || "")) : ""}</td><td class="rep-l">${nx ? esc(nx.shot || "") : ""}</td></tr>`);
+        <td>${nx ? (isWicket(nx) ? "W" : (parseExt(nx.ext).label || "")) : ""}</td><td class="rep-l">${nx ? esc(nx.shot || "") : ""}</td></tr>`);
     });
   });
   const summary = (() => {
@@ -2733,7 +2733,7 @@ function reportUmpire(inns) {
     // extra rows can play their ball's clip on click.
     const rows = [
       ...appeals.map((b) => ({ cells: ["Appeal", b.num, b.striker, b.nonstr, b.bowler, appealType(b)], src: b })),
-      ...extras.map((b) => { const e = parseExt(b.ext); return { cells: ["Extra", b.num, b.striker, b.nonstr, b.bowler, `${e.type} ${e.runs}`], src: b }; }),
+      ...extras.map((b) => { const e = parseExt(b.ext); return { cells: ["Extra", b.num, b.striker, b.nonstr, b.bowler, `${e.label} (${e.runs})`], src: b }; }),
       ...pens.map((p) => ({ cells: ["Penalty", p.over || "", "", "", "", (p.reasons || []).join(", ") || "5 runs"], src: null })),
     ];
     const body = rows.map(({ cells: r, src }) => `<tr${src ? ballVidAttrs(src) : ""}><td>${esc(String(r[0]))}</td><td>${esc(String(r[1]))}</td><td class="rep-l">${esc(String(r[2]))}</td><td class="rep-l">${esc(String(r[3]))}</td><td class="rep-l">${esc(String(r[4]))}</td><td class="rep-l">${esc(String(r[5]))}</td></tr>`).join("");
@@ -3208,8 +3208,11 @@ async function buildMatchRegistration() {
 function renderTeamPanel(which) {
   const side = reg[which];
   const inXI = new Set(side.xi);
+  // The squad is shown A–Z so a player is quick to find; the Team Master order
+  // (side.players) is left alone. The Playing XI keeps its own order.
   const squadItems = side.players
     .filter((p) => !inXI.has(p.id))
+    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }))
     .map((p) => pickItem(p, "", which, "squad"))
     .join("");
   const xiItems = side.xi
@@ -3228,7 +3231,7 @@ function renderTeamPanel(which) {
     </div>
     <div class="team-cols">
       <div>
-        <div class="pick-col-head">Squad</div>
+        <div class="pick-col-head"><span>Squad</span>${selectAllBtn(which, "squad")}</div>
         <div class="pick-list" data-list="${which}-squad">${squadItems || ""}</div>
       </div>
       <div class="swap-col">
@@ -3238,7 +3241,7 @@ function renderTeamPanel(which) {
         <button type="button" class="swap-btn" data-move="down" data-team="${which}" title="Move down">↓</button>
       </div>
       <div>
-        <div class="pick-col-head">Playing XI (${side.xi.length})</div>
+        <div class="pick-col-head"><span>Playing XI (${side.xi.length})</span>${selectAllBtn(which, "xi")}</div>
         <div class="pick-list" data-list="${which}-xi">${xiItems || ""}</div>
       </div>
     </div>
@@ -3246,6 +3249,21 @@ function renderTeamPanel(which) {
       <div><label>Captain</label><select data-cap="${which}">${capOpts}</select></div>
       <div><label>Wicket Keeper</label><select data-wk="${which}">${wkOpts}</select></div>
     </div>`;
+}
+
+// "Select all" / "Clear" for one of a team's two lists, so a whole squad can be
+// moved into the Playing XI (or the whole XI back) in one go.
+function selectAllBtn(which, list) {
+  return `<button type="button" class="pick-all" data-select-all="${list}" data-team="${which}">Select all</button>`;
+}
+
+function syncSelectAll(panel) {
+  panel.querySelectorAll("[data-select-all]").forEach((btn) => {
+    const items = [...panel.querySelectorAll(`.pick-item[data-list="${btn.dataset.selectAll}"]`)];
+    const all = items.length > 0 && items.every((el) => el.classList.contains("selected"));
+    btn.textContent = all ? "Clear" : "Select all";
+    btn.disabled = items.length === 0;
+  });
 }
 
 function pickItem(p, num, which, list) {
@@ -3267,8 +3285,17 @@ function repaintPanel(which, root) {
 function wirePanel(which, root) {
   const panel = root.querySelector(`#panel-${which}`);
   panel.querySelectorAll(".pick-item").forEach((item) => {
-    item.addEventListener("click", () => item.classList.toggle("selected"));
+    item.addEventListener("click", () => { item.classList.toggle("selected"); syncSelectAll(panel); });
   });
+  panel.querySelectorAll("[data-select-all]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const items = [...panel.querySelectorAll(`.pick-item[data-list="${btn.dataset.selectAll}"]`)];
+      const select = !items.every((el) => el.classList.contains("selected"));
+      items.forEach((el) => el.classList.toggle("selected", select));
+      syncSelectAll(panel);
+    });
+  });
+  syncSelectAll(panel);
   panel.querySelectorAll("[data-move]").forEach((btn) => {
     btn.addEventListener("click", () => moveAction(which, btn.getAttribute("data-move"), root));
   });

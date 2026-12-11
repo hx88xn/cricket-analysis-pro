@@ -4,29 +4,42 @@
  * (prototype.js). Pure functions of logged balls; nothing here touches the DOM
  * or storage. Loaded before either page script, as plain globals.
  *
- * `ext` encoding (written by renderer.js logBall / deliveryScore):
- * "" or 0 legal; WDn = n wides in total; NBn = no-ball (bat runs in `runs`);
- * Bn / LBn byes; Pn penalty (bare P = 5); an OTn overthrow suffix never scores.
+ * `ext` encoding (written by renderer.js deliveryScore / extCell): one or more
+ * parts joined by "+", the wide or no-ball always first:
+ *   "" or 0      legal, nothing extra
+ *   WDn          n wides in total (1 + runs run); a bare WD is 1
+ *   NB           the 1-run no-ball; runs off the bat stay in `runs`
+ *   Bn / LBn     byes / leg-byes (bare = 1)
+ *   Pn           penalty runs to the batting side (bare P = 5)
+ * Combinations the Laws allow: NB+LBn, NB+Bn (byes off a no-ball), and Pn
+ * after anything ("WD+P5", "LB2+P5", "NB+B1+P5"). An OTn overthrow suffix may
+ * follow and never scores. Single-part values are exactly the old encoding, so
+ * balls saved before combinations existed read the same.
  */
 
 // ---- decoding -----------------------------------------------------------------
 
-// Decode a stored `ext` value. Legal deliveries advance the over; WD/NB do not.
-// B/LB are byes (not credited to the batter). Penalty defaults to 5.
+// Decode a stored `ext` value into its parts. `type` is the leading part (WD,
+// NB, B, LB or P); `runs` is every extra on the ball; `legal` is false for a
+// wide or no-ball; `bye` means the runs were not off the bat.
 function parseExt(ext) {
-  let s = String(ext == null ? "" : ext).trim();
-  // Overthrows ride along as an "OTn" suffix ("OT2", "NBOT1", "B2OT1"). They
-  // annotate the ball but never score (the coding screen adds no runs for
-  // them), so strip before decoding — the letter-greedy match below would
-  // otherwise read "NBOT" as an unknown LEGAL type, or "OT2" as 2 phantom
-  // extra runs.
-  s = s.replace(/OT\d*/gi, "");
-  if (!s || s === "0") return { type: "", runs: 0, legal: true, bye: false };
-  const m = /^([A-Za-z]+)(\d*)/.exec(s);
-  const type = (m ? m[1] : "").toUpperCase();
-  let n = m && m[2] ? parseInt(m[2], 10) : 1;
-  if (type === "P") n = m && m[2] ? parseInt(m[2], 10) : 5;
-  return { type, runs: n, legal: !(type === "WD" || type === "NB"), bye: (type === "B" || type === "LB") };
+  // Overthrows ("OT2", "NBOT1", "B2OT1") annotate the ball but never score.
+  const s = String(ext == null ? "" : ext).trim().replace(/OT\d*/gi, "");
+  const e = { type: "", runs: 0, legal: true, bye: false, wd: 0, nb: 0, b: 0, lb: 0, p: 0, label: "" };
+  if (!s || s === "0") return e;
+  for (const part of s.split("+")) {
+    const m = /^(WD|NB|LB|B|P)(\d*)$/i.exec(part.trim());
+    if (!m) continue; // not an extra (e.g. a stray "RBW" in very old saves)
+    const t = m[1].toUpperCase();
+    const n = m[2] ? parseInt(m[2], 10) : (t === "P" ? 5 : 1);
+    e[t.toLowerCase()] += n;
+    if (!e.type) e.type = t;
+  }
+  e.runs = e.wd + e.nb + e.b + e.lb + e.p;
+  e.legal = !(e.wd || e.nb);
+  e.bye = !!(e.b || e.lb);
+  e.label = e.type ? s.toUpperCase() : "";
+  return e;
 }
 const overIndexOf = (num) => parseInt(String(num).split(".")[0], 10) || 0; // 0-based
 const ballBat = (b) => { const e = parseExt(b.ext); return e.bye ? 0 : Math.max(0, +b.runs || 0); };
@@ -84,8 +97,9 @@ function battingCard(balls) {
       // a legal bye is still a ball faced (the coding screen counts it), just
       // never credited to the batter — a dot from his point of view
       r.balls += 1; r.dots += 1;
-    } else if (e.type === "NB") {
-      // A no-ball is a ball faced (Law 18 scoring), and runs off it are the batter's.
+    } else if (e.nb) {
+      // A no-ball is a ball faced (Law 18 scoring), and runs off the bat on it
+      // are the batter's (byes off a no-ball are not: ballBat is 0 then).
       const bat = ballBat(b);
       r.balls += 1; r.runs += bat;
       if (bat === 4) r.fours += 1;
@@ -108,7 +122,7 @@ function battingCard(balls) {
 // leg-byes and penalty runs are not the bowler's (Laws of Cricket).
 const ballConceded = (b) => {
   const e = parseExt(b.ext);
-  return ballBat(b) + (e.type === "WD" || e.type === "NB" ? e.runs : 0);
+  return ballBat(b) + e.wd + e.nb;
 };
 
 // Bowling card: one row per bowler. A maiden is a completed over (six legal
@@ -120,8 +134,8 @@ function bowlingCard(balls) {
     if (!m.has(b.bowler)) { m.set(b.bowler, { name: b.bowler, balls: 0, runs: 0, wkts: 0, dots: 0, wides: 0, noballs: 0, fours: 0, sixes: 0, overs: new Map() }); order.push(b.bowler); }
     const r = m.get(b.bowler), e = parseExt(b.ext);
     if (e.legal) r.balls += 1;
-    if (e.type === "WD") r.wides += e.runs;
-    if (e.type === "NB") r.noballs += 1;
+    r.wides += e.wd;
+    if (e.nb) r.noballs += 1;
     r.runs += ballConceded(b);
     if (ballTeam(b) === 0 && e.legal) r.dots += 1;
     if (ballBat(b) === 4) r.fours += 1;
@@ -177,6 +191,9 @@ function partnerships(balls) {
 // Extras breakdown across a ball list.
 function extraBreakdown(balls) {
   const o = { WD: 0, NB: 0, B: 0, LB: 0, P: 0 };
-  for (const b of balls) { const e = parseExt(b.ext); if (e.type in o) o[e.type] += e.runs; }
+  for (const b of balls) {
+    const e = parseExt(b.ext);
+    o.WD += e.wd; o.NB += e.nb; o.B += e.b; o.LB += e.lb; o.P += e.p;
+  }
   return o;
 }

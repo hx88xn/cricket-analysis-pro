@@ -47,9 +47,10 @@ derived from the ball log. Plain HTML/CSS/vanilla JS: no bundler, framework, tes
   `applyMatch()` (renderer.js; give old saves a default), then its Reports consumer
   in prototype.js.
 - `ext` encoding (shared by both files):
-  - `""` or `0` is legal; `WDn`, `NBn`, `Bn`, `LBn` are extras; `Pn` is a penalty (default 5).
+  - `""` or `0` is legal; `WDn`, `NB`, `Bn`, `LBn` are extras; `Pn` is a penalty (default 5).
+  - Parts combine with `+`, wide/no-ball first: `NB+LB2`, `WD2+P5`, `LB2+P5`.
   - An optional `OTn` overthrow suffix never scores.
-  - Decoders: `extNum()` (renderer.js) and `parseExt()` (scoring.js). Change both together.
+  - Written by `deliveryScore()` (renderer.js); decoded only by `parseExt()` (scoring.js).
 - RBW is a separate −3..+3 rating, not an ext value and not a wicket.
 - Log rows use two-word short names; `outBatsman` keeps the full name (`sameBatsman()`).
 - Wagon and pitch coordinates depend on handedness: each ball stores `mirrored`, and

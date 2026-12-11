@@ -1227,6 +1227,10 @@ textarea {
   align-items: stretch;
 }
 .pick-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.12em;
@@ -1234,6 +1238,19 @@ textarea {
   color: var(--muted);
   margin-bottom: 6px;
 }
+.pick-all {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(89, 176, 241, 0.45);
+  background: transparent;
+  color: var(--accent, #4db3ff);
+  font: inherit;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+.pick-all:hover:not(:disabled) { background: rgba(77, 179, 255, 0.12); }
+.pick-all:focus-visible { outline: 2px solid var(--accent, #4db3ff); outline-offset: 2px; }
+.pick-all:disabled { opacity: 0.35; cursor: default; }
 .pick-list {
   min-height: 210px;
   max-height: 230px;

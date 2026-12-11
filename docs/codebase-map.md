@@ -33,7 +33,7 @@ Line numbers drift, so search for the function name.
 | New DB column | `SCHEMA` + `ensureColumns()` in db.js, mapper (row → camelCase), save function |
 | New master option list | `MASTER_LISTS` in seed.js (`ensureMasters` back-fills), consumer `loadMasters()` in renderer.js |
 | New scoring field | renderer.js `state`, `serializeState()`, `applyMatch()` default, consumer in prototype.js reports |
-| New keypad key / extra | `getKeypadKeys`, `stageDelivery`/`logBall`, `extNum` (renderer.js) **and** `parseExt` (scoring.js) |
+| New keypad key / extra | `getKeypadKeys`, `nextSelection`/`deliveryScore`/`logBall` (renderer.js) **and** `parseExt` (scoring.js) |
 | New coding-screen overlay | `overlayX()` + `OVERLAYS` map (renderer.js), button `data-overlay="x"` in index.html, optional `SHORTCUT_TARGETS` + config.html field |
 | New Match Events item | `MATCH_EVENTS_NAV` + its overlay function in renderer.js |
 | New report tab | renderer fn + `REPORT_TABS` + `REPORT_RENDERERS` (prototype.js); optional `MR_SECTIONS` |

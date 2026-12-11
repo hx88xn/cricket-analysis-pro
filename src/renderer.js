@@ -125,6 +125,17 @@ const DISMISSAL_RULES = {
   "Handled Ball":      { bowler: false, fielders: 0, eitherEnd: true },
   "Obstructing Field": { bowler: false, fielders: 0, eitherEnd: true },
 };
+// Off a wide or a no-ball only some dismissals are possible (Laws 21.18, 22.8):
+// a no-ball (with or without byes) allows run out, handled ball and
+// obstructing the field; a wide adds stumped and hit wicket to those.
+const DISMISSALS_OFF_EXTRA = {
+  WD: ["Run Out", "Stumped", "Hit Wicket", "Handled Ball", "Obstructing Field"],
+  NB: ["Run Out", "Handled Ball", "Obstructing Field"],
+};
+function dismissalAllowed(dismissal, sel) {
+  const only = DISMISSALS_OFF_EXTRA[sel?.extType];
+  return !only || !dismissal || only.includes(dismissal);
+}
 const bowlerCredited = (dismissal) => (DISMISSAL_RULES[dismissal] || { bowler: true }).bowler;
 
 const MATCH_EVENTS_NAV = [
@@ -425,7 +436,7 @@ function fillKeypad() {
     const isRunKey = k.type === "run" || k.type === "run4" || k.type === "run6";
     // A run and an extra can be staged together (W then 2), so both stay lit.
     if (staged && ((isRunKey && staged.run === k.val)
-        || ((k.type === "ext" || k.type === "pen") && k.ext === staged.ext))) {
+        || ((k.type === "ext" || k.type === "pen") && (staged.ext || []).includes(k.ext)))) {
       b.classList.add("staged");
     }
     if (k.disabled) {
@@ -720,13 +731,35 @@ function enterBallInputEdit(log, index) {
   clearPitchDots();
   drawBallReview(r);
   updateInputLock(); // unlock the panels for the edit
-  toast(`Editing ball ${r.num} — draw or select to update, then press Done Editing`);
+  showEditBanner();
+}
+
+// While a saved ball is being edited the screen must not pass for live
+// scoring: an amber frame plus this bar naming the ball, with its own way out.
+function showEditBanner() {
+  const r = editingBallRow();
+  if (!r) return;
+  let bar = document.getElementById("edit-banner");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "edit-banner";
+    bar.className = "edit-banner";
+    bar.setAttribute("role", "status");
+    bar.innerHTML = `<span class="edit-banner-tag">EDIT MODE</span><span class="edit-banner-text"></span>
+      <button type="button" class="edit-banner-done">Done Editing</button>`;
+    bar.querySelector(".edit-banner-done").addEventListener("click", exitBallInputEdit);
+    document.body.appendChild(bar);
+  }
+  const inn = editingBall.log === state.log ? state.innings : 1;
+  bar.querySelector(".edit-banner-text").textContent =
+    `Ball ${r.num} (${ballTag(r)}), innings ${inn}. The keypad, wagon wheel, pitch map and grids change this ball, not the live one.`;
 }
 
 function exitBallInputEdit() {
   if (!editingBall) return;
   editingBall = null;
   document.body.classList.remove("edit-mode");
+  document.getElementById("edit-banner")?.remove();
   const btn = document.getElementById("btn-editmode");
   if (btn) btn.textContent = "Edit Mode";
   clearReview();
@@ -1224,6 +1257,10 @@ function positionMenu(menu, clientX, clientY) {
 // ---- Keypad / scoring -----------------------------------------------------
 
 function handleKeypad(k, btn, e) {
+  if (editingBall && (k.type === "wicket" || k.type === "pen")) {
+    toast("Wickets and penalties can't be changed in Edit Mode. Use Undo for the last ball, or the Extras field in Edit Ball");
+    return;
+  }
   if (k.type === "wicket") {
     // Red Wicket ▾: open the full Wickets overlay (dismissal + fielder + …).
     closeContextMenu();
@@ -1231,7 +1268,8 @@ function handleKeypad(k, btn, e) {
     return;
   }
   if (k.type === "pen") {
-    overlayPenalty();
+    if (state.pending?.penalty) removeStagedPenalty();
+    else overlayPenalty();
     return;
   }
   if (k.type === "run4" || k.type === "run6") {
@@ -1261,8 +1299,8 @@ function handleKeypad(k, btn, e) {
 // Stage a plain run value (boundary flag distinguishes a hit-to-the-rope 4/6
 // from one run along the ground, which affects the batter's 4s/6s tally).
 function stageRun(val, boundary) {
-  const extType = state.pending?.extType || "";
-  stageDelivery({ ran: val, ranBoundary: boundary, ...deliveryScore(extType, val, boundary, state.pending?.penaltyRuns) }, { run: val });
+  if (editingBall) { rescoreEditedBall({ ran: val, boundary }); return; }
+  stageDelivery({ ran: val, ranBoundary: boundary, ...deliveryScore(selectionOf(state.pending), val, boundary) }, { run: val });
   // Auto End Ball (Configuration → Coding Preferences): entering a run commits
   // the delivery immediately. Extras/wickets still stage until End Ball so runs
   // can be combined on the same ball.
@@ -1335,34 +1373,89 @@ function handleExtra(ext) {
   if (["WD", "NB", "LB", "B"].includes(ext)) stageExtra(ext);
 }
 
-// The extra type and the runs are keyed separately and in either order (W then
-// 2, or 2 then W), so the scoring fields are rebuilt from both on every key.
-// Pressing the same extra key again takes it off.
-function stageExtra(ext, penaltyRuns) {
-  const p = state.pending || {};
-  const extType = p.extType === ext && ext !== "P" ? "" : ext;
-  const pen = penaltyRuns ?? p.penaltyRuns;
-  stageDelivery({ extType, penaltyRuns: pen, ...deliveryScore(extType, p.ran || 0, !!p.ranBoundary, pen) }, { ext: extType });
+// The extras chosen for one ball: the wide or no-ball (or a bye / leg-bye on
+// its own) as `extType`, byes run off a no-ball as `byeType`, and penalty runs
+// to the batting side, which can go with any of them.
+function selectionOf(p) {
+  return { extType: p?.extType || "", byeType: p?.byeType || "", penalty: Number(p?.penalty) || 0 };
+}
+const extKeysOf = (sel) => [sel.extType, sel.byeType, sel.penalty ? "P" : ""].filter(Boolean);
+
+// One extra key pressed on top of the current selection. Returns the new
+// selection, or a message when the Laws rule the combination out.
+//   WD / NB  toggle; one replaces the other (a ball is a wide or a no-ball).
+//            Turning NB on keeps a bye already keyed: it becomes NB + bye.
+//   LB / B   with NB: the byes run off the no-ball (NB+LB2). Never on a wide:
+//            every run off a wide is a wide. On their own they toggle.
+//   P        sets the penalty runs; any ball can carry them.
+function nextSelection(sel, key, penaltyRuns) {
+  const s = { ...sel };
+  if (key === "P") return { ...s, penalty: Number(penaltyRuns) || 5 };
+  if (key === "WD") return s.extType === "WD" ? { ...s, extType: "" } : { ...s, extType: "WD", byeType: "" };
+  if (key === "NB") {
+    if (s.extType === "NB") return { ...s, extType: s.byeType, byeType: "" };
+    return { ...s, extType: "NB", byeType: s.extType === "LB" || s.extType === "B" ? s.extType : "" };
+  }
+  if (s.extType === "WD") return "Every run off a wide is a wide: byes and leg-byes can't go with it";
+  if (s.extType === "NB") return { ...s, byeType: s.byeType === key ? "" : key };
+  return { ...s, extType: s.extType === key ? "" : key, byeType: "" };
 }
 
-// Laws of Cricket scoring for one delivery, from its extra type and the runs
-// keyed with it (`ran`; a boundary is 4 or 6):
-//   WD    every run is a wide: 1 + ran extras, nothing to the batter, not legal.
-//   NB    1 no-ball extra; ran is off the bat, credited to the batter; not legal.
-//   LB/B  ran are (leg-)byes (1 if none keyed); legal, nothing to the batter.
-//   P     penalty runs (5 unless the scorer sets another number) to the batting
-//         side, on top of any runs off the bat.
-// `runs` is always bat runs and `ext` the extras total — the encoding extNum()
-// here and parseExt() in prototype.js read ("WD3" = three wides).
-function deliveryScore(extType, ran, boundary, penaltyRuns = 5) {
-  switch (extType) {
-    case "WD": return { runs: 0, ext: 1 + ran, extLabel: "WD", legal: false, bye: false, boundary: false };
-    case "NB": return { runs: ran, ext: 1, extLabel: "NB", legal: false, bye: false, boundary };
-    case "LB":
-    case "B": return { runs: 0, ext: ran || 1, extLabel: extType, legal: true, bye: true, boundary: false };
-    case "P": return { runs: ran, ext: Number(penaltyRuns) || 5, extLabel: "P", legal: true, bye: false, boundary };
-    default: return { runs: ran, ext: 0, extLabel: "", legal: true, bye: false, boundary };
+// The extra type and the runs are keyed separately and in either order (W then
+// 2, or 2 then W), so the scoring fields are rebuilt from both on every key.
+function stageExtra(key, penaltyRuns) {
+  const p = state.pending || {};
+  const base = editingBall ? rowDelivery(editingBallRow()) : selectionOf(p);
+  const next = nextSelection(base, key, penaltyRuns);
+  if (typeof next === "string") { toast(next); return; }
+  if (editingBall) { rescoreEditedBall(next); return; }
+  if (p.wicket && !dismissalAllowed(p.dismissal, next)) {
+    toast(`${p.dismissal} isn't possible off a ${next.extType === "WD" ? "wide" : "no-ball"}`);
+    return;
   }
+  stageDelivery({ ...next, ...deliveryScore(next, p.ran || 0, !!p.ranBoundary) }, { ext: extKeysOf(next) });
+}
+
+// Second press of Penalty: take the staged penalty off this ball, along with
+// the record the Penalty popup added for it.
+function removeStagedPenalty() {
+  const p = state.pending || {};
+  const next = { ...selectionOf(p), penalty: 0 };
+  const at = `${state.over}.${state.ball}`;
+  const i = state.penalties.map((x) => x.side === "Batting" && x.innings === state.innings && x.over === at).lastIndexOf(true);
+  if (i >= 0) state.penalties.splice(i, 1);
+  stageDelivery({ ...next, ...deliveryScore(next, p.ran || 0, !!p.ranBoundary) }, { ext: extKeysOf(next) });
+  toast("Penalty taken off this ball");
+}
+
+// Laws of Cricket scoring for one delivery, from its extras selection
+// (selectionOf) and the runs keyed with it (`ran`; a boundary is 4 or 6):
+//   WD      every run is a wide: 1 + ran wides, nothing to the batter, not legal.
+//   NB      1 no-ball extra, not legal. Ran is off the bat (the batter's) unless
+//           byeType is set, when it is byes / leg-byes (1 if none keyed).
+//   LB/B    ran are (leg-)byes (1 if none keyed); legal, nothing to the batter.
+//   penalty added on top of whatever else the ball scored.
+// `runs` is bat runs, `ext` every extra, `code` the stored ext text (scoring.js
+// parseExt reads it) and `bowlerExtras` the extras charged to the bowler
+// (wides and the no-ball; never byes or penalty runs).
+function deliveryScore(sel, ran = 0, boundary = false) {
+  const { extType = "", byeType = "", penalty = 0 } = sel || {};
+  const pen = Math.max(0, Number(penalty) || 0);
+  let runs = 0, wd = 0, nb = 0, byes = 0, byeKind = "";
+  if (extType === "WD") wd = 1 + ran;
+  else if (extType === "NB") {
+    nb = 1;
+    if (byeType) { byeKind = byeType; byes = ran || 1; } else runs = ran;
+  } else if (extType === "LB" || extType === "B") { byeKind = extType; byes = ran || 1; }
+  else runs = ran;
+  const code = [wd && `WD${wd > 1 ? wd : ""}`, nb && "NB", byes && `${byeKind}${byes > 1 ? byes : ""}`, pen && `P${pen}`]
+    .filter(Boolean).join("+");
+  return {
+    extType, byeType: nb ? byeKind : "", penalty: pen,
+    runs, ext: wd + nb + byes + pen, code, legal: !wd && !nb, bye: byes > 0,
+    boundary: !!boundary && runs > 0, wide: wd > 0, noBall: nb > 0, byes, byeKind,
+    ranRuns: wd ? wd - 1 : byes || runs, bowlerExtras: wd + nb,
+  };
 }
 
 // Stage (queue) the current ball's data without committing. The ball is only
@@ -1370,6 +1463,7 @@ function deliveryScore(extType, ran, boundary, penaltyRuns = 5) {
 // merged so runs, extras, overthrow, wicket etc. accumulate for the one ball;
 // `keyMark` (optional) highlights the matching keypad key until commit.
 function stageDelivery(params, keyMark) {
+  if (editingBall) { editBallEvent(params); return; }
   if (!ballInputAllowed()) return; // over + ball must be started first
   state.pending = { ...(state.pending || { runs: 0, ext: 0, legal: true }), ...params };
   // keep the wagon-line colour in sync with the staged run value
@@ -1421,24 +1515,26 @@ function shortName(name) {
   return (name || "").split(" ").slice(0, 2).join(" ");
 }
 
-// Extras cell of a log row: "WD3", "NB", "LB2", "P5", plus "OTn" for an
-// overthrow. A bare "P" decodes as 5 (parseExt), so a penalty keeps its number.
-function extCell(extLabel, ext, overthrow = 0) {
-  const otLabel = overthrow ? `OT${overthrow}` : "";
-  return extLabel ? `${extLabel}${ext > 1 || extLabel === "P" ? ext : ""}${otLabel}` : (otLabel || ext);
+// Extras cell of a log row: the delivery's code ("WD3", "NB+LB2", "P5") plus
+// "OTn" for an overthrow; 0 for a plain ball.
+function extCell(code, overthrow = 0) {
+  return `${code || ""}${overthrow ? `OT${overthrow}` : ""}` || 0;
 }
 
 // Ball-by-ball tag (This Over strip): B4/B6 boundaries, plain runs, WD/NB with
-// the runs run on them ("WD+2"), byes as "2lb".
-function ballTally({ runs, ext, extLabel, legal, bye, boundary }) {
-  const ranRuns = bye ? ext : extLabel === "WD" ? Math.max(0, ext - 1) : runs;
-  if (!legal) return `${extLabel}${ranRuns > 0 ? `+${ranRuns}` : ""}`;
-  if (bye) return `${ext || 1}${extLabel.toLowerCase()}`;
-  if (boundary) return `B${runs}`;
-  return String(runs);
+// the runs run on them ("WD+2", "NB+4", "NB+2lb"), byes as "2lb", and "+P5"
+// for penalty runs.
+function ballTally(d) {
+  const pen = d.penalty ? `+P${d.penalty}` : "";
+  const byes = d.byes ? `${d.byes}${String(d.byeKind).toLowerCase()}` : "";
+  if (d.wide) return `WD${d.ranRuns > 0 ? `+${d.ranRuns}` : ""}${pen}`;
+  if (d.noBall) return `NB${byes ? `+${byes}` : d.runs > 0 ? `+${d.runs}` : ""}${pen}`;
+  if (byes) return `${byes}${pen}`;
+  return `${d.boundary ? "B" : ""}${d.runs}${pen}`;
 }
 
-function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = false, wicket = false, extLabel = "", overthrow = 0, rbw = 0, outBatsman = null, dismissal = "", fielders = [] }) {
+function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = false, wicket = false, code = "", overthrow = 0, rbw = 0, outBatsman = null, dismissal = "", fielders = [],
+  wide = false, noBall = false, byes = 0, byeKind = "", penalty = 0, ranRuns: ranKeyed = null, bowlerExtras = 0 }) {
   if (!ballInputAllowed()) return; // over + ball must be started first
   // The over already holds its six legal balls — the scorer answered the
   // six-ball prompt with "Continue Over". That extra time is for illegal
@@ -1457,7 +1553,7 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
   // Over-throw is an external parameter: it is recorded against the ball for
   // analysis but does NOT add to the score (see below), so it only annotates
   // the extras column.
-  const extCol = extCell(extLabel, ext, overthrow);
+  const extCol = extCell(code, overthrow);
   state.log.push(row(
     ballNum,
     shortName(state.bowler),
@@ -1503,8 +1599,7 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
 
   // Runs the batters physically ran decide the strike: wides beyond the first
   // and (leg-)byes are run too, not just runs off the bat.
-  const ranRuns = bye ? ext : extLabel === "WD" ? Math.max(0, ext - 1) : runs;
-  const noBall = extLabel === "NB";
+  const ranRuns = ranKeyed ?? runs;
 
   // batter credit (byes/extras don't credit the batter; never credit negatives).
   // A no-ball counts as a ball faced and its runs off the bat are the batter's;
@@ -1525,15 +1620,15 @@ function logBall({ runs = 0, ext = 0, boundary = false, legal = true, bye = fals
     state.bat.striker.balls += 1; // legal bye still a ball faced
   }
 
-  // bowler figures (concedes everything except byes/leg-byes and penalty runs;
-  // run-outs not negative)
-  state.bowl.runs += Math.max(0, runs) + (bye || extLabel === "P" ? 0 : ext);
+  // bowler figures: bat runs plus wides and the no-ball, never byes, leg-byes
+  // or penalty runs (run-outs not negative)
+  state.bowl.runs += Math.max(0, runs) + bowlerExtras;
   if (legal) state.bowl.balls += 1;
 
   // over running tally — standard ball-by-ball tags: W (wicket), B4/B6 (boundary
   // four/six), the plain number for ran runs, WD/NB (+ runs off the bat) for
   // illegal balls, byes/leg-byes as e.g. 2b / 1lb.
-  const tally = wicket ? "W" : ballTally({ runs, ext, extLabel, legal, bye, boundary });
+  const tally = wicket ? "W" : ballTally({ runs, boundary, wide, noBall, byes, byeKind, penalty, ranRuns });
   state.thisOver.push(tally);
   logged.tally = tally; // reused by the full-innings ball-by-ball strip
   state.overRunsThisOver += runs + ext;
@@ -2362,8 +2457,11 @@ function render() {
   // this-over chips: one circle per ball of the current over, latest highlighted
   const to = document.getElementById("this-over");
   if (to) {
+    // This Over holds the last balls logged, in order, so chip i is log row
+    // (log length − chips + i).
     const last = state.thisOver.length - 1;
-    to.innerHTML = state.thisOver.map((t, i) => ballChipHtml(t, i === last)).join("");
+    const first = state.log.length - state.thisOver.length;
+    to.innerHTML = state.thisOver.map((t, i) => ballChipHtml(t, i === last, first >= 0 ? first + i : null)).join("");
   }
 
   renderLog();
@@ -2413,13 +2511,18 @@ function setBowl(k, v) {
 const expandedOvers = new Set();
 
 // One ball-by-ball chip. Tag colours: W red, B4/4 blue, B6/6 gold, extras amber.
-function ballChipHtml(t, current) {
+// With `index` (the ball's place in state.log) the chip is a button that opens
+// that ball like a click on its Ball by Ball row (selectLoggedBall).
+function ballChipHtml(t, current, index = null) {
   const s = String(t);
   const cls = s === "W" ? "chip-w"
     : s === "B6" || s === "6" ? "chip-6"
     : s === "B4" || s === "4" ? "chip-4"
     : /^(WD|NB|P)/i.test(s) || /b$/i.test(s) ? "chip-ext" : "";
-  return `<span class="over-chip ${cls}${current ? " current" : ""}">${s}</span>`;
+  const r = index === null ? null : state.log[index];
+  if (!r) return `<span class="over-chip ${cls}${current ? " current" : ""}">${esc(s)}</span>`;
+  return `<button type="button" class="over-chip chip-btn ${cls}${current ? " current" : ""}" data-index="${index}"
+    title="Ball ${escAttr(r.num)}: show its inputs and video">${esc(s)}</button>`;
 }
 
 // Ball-by-ball tag for a logged row: the tally recorded at scoring time, else
@@ -2484,11 +2587,11 @@ function renderLog(preserveScroll = false) {
   const strip = document.getElementById("innings-balls");
   if (strip) {
     let prevOver = null;
-    strip.innerHTML = state.log.map((r) => {
+    strip.innerHTML = state.log.map((r, i) => {
       const over = parseInt(String(r.num), 10) || 0;
       const brk = prevOver !== null && over !== prevOver ? '<span class="over-break"></span>' : "";
       prevOver = over;
-      return brk + ballChipHtml(ballTag(r), false);
+      return brk + ballChipHtml(ballTag(r), false, i);
     }).join("");
     strip.scrollLeft = strip.scrollWidth;
   }
@@ -3154,6 +3257,16 @@ function overlayWickets() {
   openOverlay(popupShell("WICKETS", body));
   const root = overlayRoot();
   const fieldsEl = document.getElementById("wkt-fields");
+  const sel = selectionOf(state.pending);
+  if (DISMISSALS_OFF_EXTRA[sel.extType]) {
+    const off = sel.extType === "WD" ? "a wide" : "a no-ball";
+    root.querySelectorAll("[data-dismiss]").forEach((b) => {
+      if (dismissalAllowed(b.textContent.trim(), sel)) return;
+      b.disabled = true;
+      b.title = `Not possible off ${off}`;
+    });
+    fieldsEl.innerHTML = `<p class="wkt-hint">This ball is ${off}: only the dismissals still lit are possible.</p>`;
+  }
   let dismissal = null;
 
   const fixed = (label, value) =>
@@ -4035,9 +4148,7 @@ const esc = (v) => String(v)
 // Numeric run value carried by an extras cell ("0", "WD", "WD1", "LB", 2 …).
 function extNum(ext) {
   if (typeof ext === "number") return ext;
-  const m = String(ext).match(/\d+/);
-  if (m) return Number(m[0]);
-  return /^(NB|WD|LB|B)/i.test(String(ext).trim()) ? 1 : 0;
+  return parseExt(ext).runs;
 }
 
 // Edit one logged ball. `log` defaults to the live innings; Edit Mode can pass
@@ -4069,38 +4180,50 @@ function overlayEditBall(index, log = state.log) {
     <div class="btn-row-modal">
       <button class="m-btn m-green" id="eb-save">Save</button>
       <button class="m-btn m-yellow" id="eb-screen">Edit On-Screen Inputs</button>
-      <button class="m-btn m-blue" id="eb-clip">Replace Video Clip</button>
+      <button class="m-btn m-blue" id="eb-clip">${r.noClip ? "Add Video Clip" : "Replace Video Clip"}</button>
       <button class="m-btn m-red" id="eb-delete">Delete</button>
     </div>`;
   openOverlay(popupShell(`EDIT BALL ${r.num}`, body));
 
+  // Returns false (and leaves the ball as it was) when the change would put a
+  // 7th legal ball in the over.
   const applyFields = () => {
-    const oldVal = (Number(r.runs) || 0) + extNum(r.ext);
-    r.bowler = fieldVal("eb-bowler");
-    r.striker = fieldVal("eb-striker");
-    r.nonstr = fieldVal("eb-nonstr");
-    r.bowl = fieldVal("eb-bowl");
-    r.shot = fieldVal("eb-shot");
-    r.runs = Number(fieldVal("eb-runs")) || 0;
-    r.ext = fieldVal("eb-ext");
-    r.marked = !!document.getElementById("eb-marked")?.checked;
-    const newVal = (Number(r.runs) || 0) + extNum(r.ext);
-    if (live) state.runs = Math.max(0, state.runs + (newVal - oldVal)); // keep score in sync
+    const runs = Number(fieldVal("eb-runs")) || 0, ext = fieldVal("eb-ext").toUpperCase().replace(/\s+/g, "");
+    const scoreChanged = runs !== (Number(r.runs) || 0) || ext !== String(r.ext ?? "").toUpperCase();
+    const typed = rowDelivery({ runs, ext, tally: r.tally });
+    if (scoreChanged && r.wicket && !dismissalAllowed(r.dismissal, typed)) {
+      toast(`This ball is a wicket (${r.dismissal}), which isn't possible off a ${typed.extType === "WD" ? "wide" : "no-ball"}`);
+      return false;
+    }
+    if (scoreChanged && !legalBallFits(log, r, rowLegal({ ext }))) return false;
+    applyRowChange(log, r, () => {
+      r.bowler = fieldVal("eb-bowler");
+      r.striker = fieldVal("eb-striker");
+      r.nonstr = fieldVal("eb-nonstr");
+      r.bowl = fieldVal("eb-bowl");
+      r.shot = fieldVal("eb-shot");
+      r.marked = !!document.getElementById("eb-marked")?.checked;
+      if (!scoreChanged) return;
+      const d = deliveryScore(typed, typed.ran, typed.boundary);
+      r.runs = d.runs;
+      r.ext = extCell(d.code, Number(r.overthrow) || 0);
+      if (!r.wicket) r.tally = ballTally(d);
+    });
+    return true;
   };
   document.getElementById("eb-save")?.addEventListener("click", () => {
-    applyFields();
+    if (!applyFields()) return;
     closeOverlay();
-    render();
+    toast(`Ball ${r.num} updated`);
   });
   // Continue on the coding surfaces: wagon wheel, pitch map, grids and tags
   // now update this ball until Done Editing is pressed.
   document.getElementById("eb-screen")?.addEventListener("click", () => {
-    applyFields();
+    if (!applyFields()) return;
     closeOverlay();
-    render();
     enterBallInputEdit(log, index);
   });
-  document.getElementById("eb-clip")?.addEventListener("click", () => replaceBallClip(r, live ? state.innings : 1));
+  document.getElementById("eb-clip")?.addEventListener("click", () => replaceBallClip(r, live ? state.innings : 1, log));
   document.getElementById("eb-delete")?.addEventListener("click", () => {
     if (removeBall(log, index)) closeOverlay();
   });
@@ -4114,8 +4237,7 @@ function overlayEditBall(index, log = state.log) {
 // — a wicket brought in a new batter, which Undo (last ball) reverses properly.
 
 const overOf = (r) => parseInt(String(r.num), 10) || 0;
-const rowExt = (r) => String(r.ext ?? "").replace(/OT\d*/gi, "");
-const rowLegal = (r) => !/^(WD|NB)/i.test(rowExt(r));
+const rowLegal = (r) => parseExt(r.ext).legal;
 
 // The clip label a ball was filmed under: its own stamp, or none for a ball
 // inserted by hand. Shared by the coding screen player and Edit Ball.
@@ -4139,11 +4261,10 @@ function renumberOver(log, over) {
 
 // Add (sign 1) or take away (sign -1) one ball's effect on the live counters.
 function applyBallToTotals(r, sign) {
-  const e = rowExt(r);
-  const legal = rowLegal(r);
-  const bye = /^L?B\d*$/i.test(e);
-  const wide = /^WD/i.test(e);
-  const bat = bye ? 0 : Math.max(0, Number(r.runs) || 0);
+  const e = parseExt(r.ext);
+  const legal = e.legal;
+  const wide = e.wd > 0;
+  const bat = e.bye ? 0 : Math.max(0, Number(r.runs) || 0);
   const total = ballTotal(r);
   state.runs = Math.max(0, state.runs + sign * total);
 
@@ -4167,6 +4288,85 @@ function rebuildThisOver() {
   const rows = state.log.filter((r) => overOf(r) === state.over);
   state.thisOver = rows.map(ballTag);
   state.overRunsThisOver = rows.reduce((t, r) => t + ballTotal(r), 0);
+}
+
+// Read a logged row back into deliveryScore() terms: its extras selection, the
+// runs keyed with it, and whether those runs were a boundary. The log does not
+// store the boundary flag; a legal boundary shows in its tally (B4/B6), and 4
+// or 6 off the bat on a no-ball is taken as hit to the rope.
+function rowDelivery(r) {
+  const e = parseExt(r.ext);
+  const extType = e.wd ? "WD" : e.nb ? "NB" : e.lb ? "LB" : e.b ? "B" : "";
+  const byeType = e.nb ? (e.lb ? "LB" : e.b ? "B" : "") : "";
+  const runs = Math.max(0, Number(r.runs) || 0);
+  const ran = e.wd ? Math.max(0, e.wd - 1) : e.bye ? e.lb + e.b : runs;
+  const boundary = /^B[46]/.test(String(r.tally)) || (e.nb > 0 && !byeType && (ran === 4 || ran === 6));
+  return { extType, byeType, penalty: e.p, ran, boundary };
+}
+
+// Whether `r` may be (or stay) a legal ball without its over going past six.
+function legalBallFits(log, r, legal) {
+  if (!legal || rowLegal(r)) return true;
+  const inOver = log.filter((x) => x !== r && overOf(x) === overOf(r) && rowLegal(x)).length;
+  if (inOver < 6) return true;
+  toast(`Over ${overOf(r) + 1} already has 6 legal balls`);
+  return false;
+}
+
+// Change a logged ball and keep everything derived from it in step: the live
+// totals and figures (taken off before, put back after), the over's ball
+// numbers and the This Over strip. A 1st-innings ball edited in the chase only
+// changes its row: that innings' total and the target are already fixed.
+function applyRowChange(log, r, change) {
+  const live = log === state.log;
+  pushHistory();
+  if (live) applyBallToTotals(r, -1);
+  change();
+  if (live) applyBallToTotals(r, 1);
+  renumberOver(log, overOf(r));
+  if (live) rebuildThisOver();
+  scheduleSave();
+  render();
+}
+
+// Keypad in Edit Mode: runs and extras rewrite the ball being edited instead of
+// staging a new delivery. `change` overrides part of the row's current
+// delivery ({ ran, boundary } from a run key, { extType } from an extra key).
+function rescoreEditedBall(change) {
+  const { log } = editingBall, r = editingBallRow();
+  const next = { ...rowDelivery(r), ...change };
+  const d = deliveryScore(next, next.ran, next.boundary);
+  if (r.wicket && !dismissalAllowed(r.dismissal, next)) {
+    toast(`This ball is a wicket (${r.dismissal}), which isn't possible off a ${next.extType === "WD" ? "wide" : "no-ball"}`);
+    return;
+  }
+  if (!legalBallFits(log, r, d.legal)) return;
+  applyRowChange(log, r, () => {
+    r.runs = d.runs;
+    r.ext = extCell(d.code, Number(r.overthrow) || 0);
+    if (!r.wicket) r.tally = ballTally(d);
+  });
+  drawBallReview(r);
+  showEditBanner();
+  toast(`Ball ${r.num} is now ${ballTag(r)}`);
+}
+
+// Overthrow / RBW pickers in Edit Mode. An overthrow only annotates the extras
+// cell (it never scores), so neither changes the totals.
+function editBallEvent(params) {
+  const r = editingBallRow();
+  if ("overthrow" in params) {
+    r.overthrow = Number(params.overthrow) || 0;
+    const d = rowDelivery(r);
+    r.ext = extCell(deliveryScore(d, d.ran, d.boundary).code, r.overthrow);
+  } else if ("rbw" in params) {
+    r.rbw = Number(params.rbw) || 0;
+  } else {
+    return;
+  }
+  scheduleSave();
+  render();
+  toast(`Ball ${r.num} updated`);
 }
 
 // Remove the ball at `index`. Returns true when it was removed.
@@ -4200,7 +4400,7 @@ function overlayInsertBall(index, after) {
   if (!ref) return;
   const over = overOf(ref);
   const runOpts = [0, 1, 2, 3, 4, 5, 6, 7].map((n) => `<option>${n}</option>`).join("");
-  const extOpts = [["", "None"], ["WD", "Wide"], ["NB", "No Ball"], ["LB", "Leg Bye"], ["B", "Bye"]]
+  const extOpts = [["", "None"], ["WD", "Wide"], ["NB", "No Ball"], ["NB+LB", "No Ball + Leg Byes"], ["NB+B", "No Ball + Byes"], ["LB", "Leg Bye"], ["B", "Bye"]]
     .map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
   const inp = (id, label, v) =>
     `<label class="f-row"><span class="f-label">${label}</span><input class="f-input" id="${id}" value="${escAttr(v)}" /></label>`;
@@ -4209,6 +4409,7 @@ function overlayInsertBall(index, after) {
     <label class="f-row"><span class="f-label">Extra</span><select class="f-select" id="ib-ext">${extOpts}</select></label>
     <label class="f-row"><span class="f-label">Runs</span><select class="f-select" id="ib-runs">${runOpts}</select></label>
     <label class="f-row"><span class="f-label">Boundary (4 / 6)</span><input type="checkbox" id="ib-boundary" class="f-check" /></label>
+    <label class="f-row"><span class="f-label">Penalty Runs (batting side)</span><input class="f-input" id="ib-pen" type="number" min="0" max="20" value="0" /></label>
     ${inp("ib-bowler", "Bowler", ref.bowler)}
     ${inp("ib-striker", "Striker", ref.striker)}
     ${inp("ib-nonstr", "Non-Striker", ref.nonstr)}
@@ -4218,15 +4419,17 @@ function overlayInsertBall(index, after) {
     </div>`;
   openOverlay(popupShell("INSERT BALL", body));
   document.getElementById("ib-save")?.addEventListener("click", () => {
-    const extType = fieldVal("ib-ext");
+    const [extType, byeType = ""] = fieldVal("ib-ext").split("+");
     const ran = Number(fieldVal("ib-runs")) || 0;
+    const penalty = Math.round(Number(fieldVal("ib-pen")) || 0);
+    if (penalty < 0 || penalty > 20) { toast("Penalty runs are 0–20"); return; }
     const boundary = !!document.getElementById("ib-boundary")?.checked && (ran === 4 || ran === 6);
-    const d = deliveryScore(extType, ran, boundary);
+    const d = deliveryScore({ extType, byeType, penalty }, ran, boundary);
     const legalInOver = state.log.filter((r) => overOf(r) === over && rowLegal(r)).length;
     if (d.legal && legalInOver >= 6) { toast(`Over ${over + 1} already has 6 legal balls — remove one first, or insert a wide/no-ball`); return; }
     const bowler = fieldVal("ib-bowler").toUpperCase(), striker = fieldVal("ib-striker").toUpperCase();
     if (!bowler || !striker) { toast("Bowler and striker are required"); return; }
-    const r = row(`${over}.0`, bowler, striker, fieldVal("ib-nonstr").toUpperCase(), "", "", d.runs, extCell(d.extLabel, d.ext));
+    const r = row(`${over}.0`, bowler, striker, fieldVal("ib-nonstr").toUpperCase(), "", "", d.runs, extCell(d.code));
     Object.assign(r, { tally: ballTally(d), noClip: true, wagon: null, pitch: [], mirrored: ref.mirrored,
       tags: {}, overthrow: 0, rbw: 0, inserted: true });
     pushHistory();
@@ -4260,15 +4463,35 @@ function openBallRowMenu(index, x, y) {
   setTimeout(() => document.addEventListener("mousedown", onDocDownForMenu, true), 0);
 }
 
-// Swap the saved clip of one ball for another video file. The previous clip
-// is kept in the match folder's "replaced" subfolder (see main.js).
-async function replaceBallClip(r, innings) {
-  if (r.noClip) { toast("This ball was inserted by hand and has no video slot"); return; }
-  const m = /^(\d+)\.(\d+)/.exec(clipKeyOf(r));
-  if (!m || !window.cricketApp?.replaceBallClip) { toast("Video clips can only be replaced in the desktop app"); return; }
+// Clip slot for a ball inserted by hand: the over plus a ball number from 10 up
+// that no other ball in the over uses. Live captures are numbered by legal
+// ball (1–6, 7 only after the six-ball prompt's Continue), so these stay clear
+// of every filmed delivery.
+function insertedClipKey(log, r) {
+  const over = overOf(r);
+  const used = new Set(log.filter((x) => overOf(x) === over).map(clipKeyOf));
+  let n = 10;
+  while (used.has(`${over}.${n}`)) n += 1;
+  return `${over}.${n}`;
+}
+
+// Swap the saved clip of one ball for another video file, or give a ball
+// inserted by hand its first clip. The previous clip is kept in the match
+// folder's "replaced" subfolder (see main.js).
+async function replaceBallClip(r, innings, log = state.log) {
+  if (!window.cricketApp?.replaceBallClip) { toast("Video clips can only be added in the desktop app"); return; }
   if (!state.recordingFolder) { toast("This match has no recordings folder"); return; }
+  const key = r.noClip ? insertedClipKey(log, r) : clipKeyOf(r);
+  const m = /^(\d+)\.(\d+)/.exec(key);
+  if (!m) { toast("This ball has no video slot"); return; }
   const res = await window.cricketApp.replaceBallClip(state.recordingFolder, innings, Number(m[1]), Number(m[2]));
   if (res?.canceled) return;
+  if (res?.ok && r.noClip) {
+    // only now: a cancelled or failed pick leaves the ball as it was
+    delete r.noClip;
+    r.clipKey = key;
+    scheduleSave();
+  }
   if (!res?.ok) {
     const why = { "no-root": "Set a Video Recordings Folder in Configuration → Video first.",
       "not-a-video": "That file is not a video.", "same-file": "That is already this ball's clip." }[res?.reason];
@@ -4331,6 +4554,27 @@ function wireSpeedUnit() {
   apply(state.speedUnit || "KPH");
 }
 
+// Select one logged ball: highlight its row (which Edit Mode then opens) and
+// its chips, show its wagon / pitch inputs and load its video. From a chip,
+// a collapsed past over is opened first so the highlighted row is in view.
+function selectLoggedBall(index, fromChip = false) {
+  const r = state.log[index];
+  const body = document.getElementById("ball-log-body");
+  if (!r || !body) return;
+  const over = parseInt(String(r.num), 10) || 0;
+  if (fromChip && over < state.over && !expandedOvers.has(over)) {
+    expandedOvers.add(over);
+    renderLog(true);
+  }
+  body.querySelectorAll("tr.selected").forEach((x) => x.classList.remove("selected"));
+  document.querySelectorAll(".chip-btn.selected").forEach((x) => x.classList.remove("selected"));
+  const tr = body.querySelector(`tr[data-index="${index}"]`);
+  tr?.classList.add("selected");
+  if (fromChip) tr?.scrollIntoView({ block: "nearest" });
+  document.querySelectorAll(`.chip-btn[data-index="${index}"]`).forEach((x) => x.classList.add("selected"));
+  showBallInputs(index);
+}
+
 function wireBallLogEditing() {
   const body = document.getElementById("ball-log-body");
   if (!body) return;
@@ -4348,9 +4592,15 @@ function wireBallLogEditing() {
     }
     const tr = e.target.closest("tr[data-index]");
     if (!tr) return;
-    body.querySelectorAll("tr.selected").forEach((x) => x.classList.remove("selected"));
-    tr.classList.add("selected");
-    showBallInputs(Number(tr.getAttribute("data-index")));
+    selectLoggedBall(Number(tr.getAttribute("data-index")));
+  });
+  // a chip in This Over / Ball by Ball does the same as clicking that ball's row
+  ["this-over", "innings-balls"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("click", (e) => {
+      const chip = e.target.closest(".chip-btn[data-index]");
+      if (!chip || editingBall) return;
+      selectLoggedBall(Number(chip.getAttribute("data-index")), true);
+    });
   });
   // right click: insert / remove / edit (live innings only)
   body.addEventListener("contextmenu", (e) => {
@@ -4515,7 +4765,14 @@ function wireOverlayButtons() {
   });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeOverlay(); closeContextMenu(); } });
   document.getElementById("btn-editmode")?.addEventListener("click", () => {
-    if (editingBall) exitBallInputEdit(); // "Done Editing"
+    if (editingBall) { exitBallInputEdit(); return; } // "Done Editing"
+    // A ball already picked in the Ball by Ball list opens straight away; the
+    // innings / over / ball form is only for finding one that isn't. The
+    // highlight is read from the list itself, so it can never point at a ball
+    // the list no longer shows (every re-render drops it).
+    const picked = document.querySelector("#ball-log-body tr.selected[data-index]");
+    const index = picked ? Number(picked.getAttribute("data-index")) : -1;
+    if (state.log[index]) overlayEditBall(index);
     else overlayEditMode();
   });
 }
@@ -4529,7 +4786,7 @@ function wireRunKeys() {
     const t = e.target;
     if (t && (t.matches?.("input, textarea, select") || t.isContentEditable)) return;
     if (!/^[0-9]$/.test(e.key)) return;
-    if (state.matchOver || !state.overStarted || !state.ballStarted) return;
+    if (!editingBall && (state.matchOver || !state.overStarted || !state.ballStarted)) return;
     const root = overlayRoot();
     if (root && !root.hidden) return; // a popup is open — keys belong to it
     e.preventDefault();
