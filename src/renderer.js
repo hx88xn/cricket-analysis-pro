@@ -2498,8 +2498,26 @@ function applyBat(who, s) {
     else if (k === "fours") cell.textContent = s.fours;
     else if (k === "sixes") cell.textContent = s.sixes;
     else if (k === "sr") cell.textContent = sr;
-    else if (k === "ps") cell.textContent = who === "nonstriker" ? `(${s.runs})` : (state.bat.striker.runs + state.bat.nonStriker.runs);
+    else if (k === "ps") {
+      const ps = currentPartnership();
+      cell.textContent = who === "nonstriker" ? `(${ps.balls})` : ps.runs;
+    }
   });
+}
+
+// The partnership at the crease: every run since the last wicket (extras and
+// penalty runs included, as on a scorecard) and the legal balls bowled in it.
+// The wicket ball itself belongs to the partnership it ended. Shown as runs on
+// the striker row and (balls) on the non-striker row.
+function currentPartnership() {
+  let runs = 0, balls = 0;
+  for (let i = state.log.length - 1; i >= 0; i -= 1) {
+    const r = state.log[i];
+    if (r.wicket) break;
+    runs += ballTotal(r);
+    if (rowLegal(r)) balls += 1;
+  }
+  return { runs: Math.max(0, runs), balls };
 }
 
 function setBowl(k, v) {
